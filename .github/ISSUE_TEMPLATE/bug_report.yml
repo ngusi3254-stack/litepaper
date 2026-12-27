@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a crash, rendering glitch, or unexpected behavior in LitePaper.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch litepaper.exe --show
+        2. Switch from ... to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version & build
+      placeholder: "e.g., Windows 11 24H2 (build 26100.xxxx), 125% DPI"
+    validations:
+      required: true
+  - type: input
+    id: monitors
+    attributes:
+      label: Display setup & GPU
+      placeholder: "e.g., 1920x1080 @ 60Hz, Intel Iris Xe / RTX 4060"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug log (optional)
+      description: Run with `--debug` and paste relevant lines (remove any personal paths or API keys first).
+      render: text
