@@ -47,6 +47,8 @@ pub const API_HOSTS: &[&str] = &[
     "wallhaven.cc",
     "pixabay.com",
     "commons.wikimedia.org",
+    "raw.githubusercontent.com",
+    "cdn.jsdelivr.net",
 ];
 
 pub const CDN_HOSTS: &[&str] = &[
@@ -59,6 +61,11 @@ pub const CDN_HOSTS: &[&str] = &[
     "i.vimeocdn.com",
     "upload.wikimedia.org",
     "thumb.wikimedia.org",
+    "raw.githubusercontent.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "cdn.jsdelivr.net",
 ];
 
 const MAX_URL_BYTES: usize = 2048;
@@ -255,10 +262,60 @@ fn parse_https_host_and_target(raw: &str) -> Result<(String, String), HttpError>
     Ok((host_raw.to_ascii_lowercase(), object_name))
 }
 
+enum HostPolicy<'a> {
+    AllowList(&'a [&'a str]),
+    AnyPublicHttps,
+}
+
+fn is_public_hostname(host_lower: &str) -> bool {
+    if !host_lower.contains('.') {
+        return false;
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".lan")
+        || host_lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns true if `raw` is a well-formed HTTPS URL targeting a public hostname on port 443.
+pub fn is_valid_public_https_url(raw: &str) -> bool {
+    parse_https_host_and_target(raw).is_ok_and(|(host, _)| is_public_hostname(&host))
+}
+
+fn validate_url_with_policy(
+    raw: &str,
+    policy: &HostPolicy<'_>,
+) -> Result<(String, String), HttpError> {
+    let (host_lower, object_name) = parse_https_host_and_target(raw)?;
+    match policy {
+        HostPolicy::AllowList(allowed) => {
+            let canonical = allowed
+                .iter()
+                .copied()
+                .find(|&h| h == host_lower.as_str())
+                .ok_or(HttpError::HostBlocked)?;
+            Ok((canonical.to_string(), object_name))
+        }
+        HostPolicy::AnyPublicHttps => {
+            if !is_public_hostname(&host_lower) {
+                return Err(HttpError::HostBlocked);
+            }
+            Ok((host_lower, object_name))
+        }
+    }
+}
+
 /// Validates an HTTPS URL strictly against `allowed_hosts`.
 ///
 /// Returns the compile-time canonical host slice from `allowed_hosts` and the
 /// request target (`object_name`) starting with `'/'`.
+#[cfg(test)]
 pub fn validate_https_url<'a>(
     raw: &str,
     allowed_hosts: &[&'a str],
@@ -839,7 +896,7 @@ fn should_skip_caller_header(name: &str, force_identity: bool) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn perform_streaming_get<F>(
     url: &str,
-    allowed_hosts: &[&str],
+    policy: HostPolicy<'_>,
     extra_headers: &[(&str, &str)],
     force_identity: bool,
     reject_non_media_ct: bool,
@@ -854,7 +911,7 @@ where
     let start = Instant::now();
     check_budget(start, deadline, cancel)?;
 
-    let (mut current_host, mut current_obj) = validate_https_url(url, allowed_hosts)?;
+    let (mut current_host, mut current_obj) = validate_url_with_policy(url, &policy)?;
     let verb_wide = to_wide_null("GET");
     let mut send_extra_headers = true;
 
@@ -862,7 +919,7 @@ where
         for hop in 0..=MAX_REDIRECTS {
             check_budget(start, deadline, cancel)?;
 
-            let host_wide = to_wide_null(current_host);
+            let host_wide = to_wide_null(&current_host);
             // SAFETY: `session` is valid, `host_wide` is NUL-terminated allowlisted host.
             let conn_ptr = unsafe {
                 WinHttpConnect(
@@ -925,8 +982,8 @@ where
                 let location =
                     query_string_header(req.as_raw(), WINHTTP_QUERY_LOCATION, max_loc_bytes)?
                         .ok_or(HttpError::HttpStatus(status))?;
-                let resolved = resolve_redirect_location(current_host, &current_obj, &location)?;
-                let (next_host, next_obj) = validate_https_url(&resolved, allowed_hosts)?;
+                let resolved = resolve_redirect_location(&current_host, &current_obj, &location)?;
+                let (next_host, next_obj) = validate_url_with_policy(&resolved, &policy)?;
                 if next_host != current_host {
                     // Permanently strip caller headers after any cross-host redirect.
                     send_extra_headers = false;
@@ -995,10 +1052,45 @@ pub fn http_get_bytes(
     deadline: Duration,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, HttpError> {
+    http_get_bytes_policy(
+        url,
+        HostPolicy::AllowList(allowed_hosts),
+        extra_headers,
+        max_bytes,
+        deadline,
+        cancel,
+    )
+}
+
+/// Fetches a user-configured public HTTPS Workshop feed resource (blocking IPs/local hosts).
+pub fn http_get_bytes_custom_https(
+    url: &str,
+    max_bytes: u64,
+    deadline: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, HttpError> {
+    http_get_bytes_policy(
+        url,
+        HostPolicy::AnyPublicHttps,
+        &[],
+        max_bytes,
+        deadline,
+        cancel,
+    )
+}
+
+fn http_get_bytes_policy(
+    url: &str,
+    policy: HostPolicy<'_>,
+    extra_headers: &[(&str, &str)],
+    max_bytes: u64,
+    deadline: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
     perform_streaming_get(
         url,
-        allowed_hosts,
+        policy,
         extra_headers,
         false,
         false,
@@ -1030,6 +1122,55 @@ pub fn http_download_to_file(
     deadline: Duration,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, HttpError> {
+    http_download_to_file_policy(
+        url,
+        HostPolicy::AllowList(allowed_hosts),
+        extra_headers,
+        dst_dir,
+        stem,
+        is_video,
+        max_bytes,
+        deadline,
+        cancel,
+    )
+}
+
+/// Downloads an image or video from a user-configured public HTTPS Workshop feed atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn http_download_to_file_custom_https(
+    url: &str,
+    dst_dir: &Path,
+    stem: &str,
+    is_video: bool,
+    max_bytes: u64,
+    deadline: Duration,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, HttpError> {
+    http_download_to_file_policy(
+        url,
+        HostPolicy::AnyPublicHttps,
+        &[],
+        dst_dir,
+        stem,
+        is_video,
+        max_bytes,
+        deadline,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_download_to_file_policy(
+    url: &str,
+    policy: HostPolicy<'_>,
+    extra_headers: &[(&str, &str)],
+    dst_dir: &Path,
+    stem: &str,
+    is_video: bool,
+    max_bytes: u64,
+    deadline: Duration,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, HttpError> {
     validate_stem(stem)?;
     validate_dst_dir(dst_dir)?;
 
@@ -1039,7 +1180,7 @@ pub fn http_download_to_file(
 
     perform_streaming_get(
         url,
-        allowed_hosts,
+        policy,
         extra_headers,
         true,
         true,

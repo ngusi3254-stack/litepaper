@@ -217,6 +217,12 @@ pub struct Config {
     pub theme: ThemeMode,
     pub wallhaven_key: SecretString,
     pub pixabay_key: SecretString,
+    pub shader_id: Option<String>,
+    pub shader_speed: f32,
+    pub shader_intensity: f32,
+    pub shader_hue: f32,
+    pub shader_mouse: bool,
+    pub workshop_feed_url: String,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -246,6 +252,12 @@ impl Default for Config {
             theme: ThemeMode::System,
             wallhaven_key: SecretString::default(),
             pixabay_key: SecretString::default(),
+            shader_id: None,
+            shader_speed: 1.0,
+            shader_intensity: 1.0,
+            shader_hue: 0.0,
+            shader_mouse: true,
+            workshop_feed_url: String::new(),
         }
     }
 }
@@ -304,6 +316,40 @@ fn parse_config_into_with_secrets(cfg: &mut Config, text: &str, allow_secrets: b
             "theme" => cfg.theme = ThemeMode::from_str(val),
             "wallhaven_key" if allow_secrets => cfg.wallhaven_key = SecretString::new(val),
             "pixabay_key" if allow_secrets => cfg.pixabay_key = SecretString::new(val),
+            "shader_id" => {
+                if val.is_empty() {
+                    cfg.shader_id = None;
+                } else {
+                    cfg.shader_id = Some(val.to_string());
+                }
+            }
+            "shader_speed" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        cfg.shader_speed = v.clamp(0.25, 2.5);
+                    }
+                }
+            }
+            "shader_intensity" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        cfg.shader_intensity = v.clamp(0.4, 1.8);
+                    }
+                }
+            }
+            "shader_hue" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        cfg.shader_hue = v.rem_euclid(360.0);
+                    }
+                }
+            }
+            "shader_mouse" => cfg.shader_mouse = parse_bool(val, true),
+            "workshop_feed_url"
+                if val.is_empty() || crate::http::is_valid_public_https_url(val) =>
+            {
+                cfg.workshop_feed_url = val.to_string();
+            }
             _ => {}
         }
     }
@@ -479,8 +525,16 @@ impl Config {
         Self::app_dir_checked().map(|d| d.join("downloads"))
     }
 
+    pub fn shaders_dir() -> Option<PathBuf> {
+        Self::app_dir_checked().map(|d| d.join("shaders"))
+    }
+
     pub fn discover_thumb_cache_dir() -> Option<PathBuf> {
         Self::app_dir_checked().map(|d| d.join("cache").join("discover_thumbs"))
+    }
+
+    pub fn favorites_path() -> PathBuf {
+        Self::app_dir().join("favorites.txt")
     }
 
     pub fn config_path() -> PathBuf {
@@ -555,6 +609,22 @@ impl Config {
         }
         let _ = writeln!(out, "lang={}", self.lang.as_str());
         let _ = writeln!(out, "theme={}", self.theme.as_str());
+        if let Some(id) = &self.shader_id {
+            if !id.is_empty() {
+                let _ = writeln!(out, "shader_id={id}");
+            }
+        }
+        let _ = writeln!(out, "shader_speed={:.2}", self.shader_speed);
+        let _ = writeln!(out, "shader_intensity={:.2}", self.shader_intensity);
+        let _ = writeln!(out, "shader_hue={:.1}", self.shader_hue);
+        let _ = writeln!(
+            out,
+            "shader_mouse={}",
+            if self.shader_mouse { "true" } else { "false" }
+        );
+        if !self.workshop_feed_url.is_empty() {
+            let _ = writeln!(out, "workshop_feed_url={}", self.workshop_feed_url);
+        }
         if include_secrets {
             if !self.wallhaven_key.is_empty() {
                 let _ = writeln!(out, "wallhaven_key={}", self.wallhaven_key.as_str());
@@ -641,7 +711,17 @@ impl Config {
                     if let Some(v) = args.next() {
                         self.preset = AmbientPreset::from_str(&v);
                         self.wallpaper_path = None;
+                        self.shader_id = None;
                         opts.config_changed = true;
+                    }
+                }
+                "--shader" => {
+                    if let Some(v) = args.next() {
+                        if !v.trim().is_empty() {
+                            self.shader_id = Some(v.trim().to_string());
+                            self.wallpaper_path = None;
+                            opts.config_changed = true;
+                        }
                     }
                 }
                 "--lang" => {
@@ -715,6 +795,7 @@ impl Config {
                     let p = Path::new(other);
                     if p.exists() {
                         self.wallpaper_path = Some(p.to_path_buf());
+                        self.shader_id = None;
                         opts.config_changed = true;
                         opts.passed_file = true;
                     }

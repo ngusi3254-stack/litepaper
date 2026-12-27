@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::discover::{DiscoverError, DiscoverItem, DiscoverSource, WallhavenCat, WallhavenSort};
 use crate::i18n::{strings, Lang, Strings};
+use crate::shader::ShaderParams;
+use crate::workshop::{format_size_compact, WorkshopCategory, WorkshopKind};
 
 pub const GALLERY_LOGICAL_W: i32 = 1080;
 pub const GALLERY_LOGICAL_H: i32 = 700;
@@ -63,7 +65,59 @@ pub const LIVE_VIDEO_SITES: &[(&str, &str)] = &[
     ("Mixkit Videos ↗", "https://mixkit.co/free-stock-video/"),
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkshopTab {
+    Featured,
+    Shaders,
+    Video,
+    Anime,
+    Photos,
+    Favorites,
+    More,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoreSubSource {
+    Wallhaven,
+    Bing,
+    Nasa,
+    Apod,
+    Wiki,
+}
+
+impl MoreSubSource {
+    pub fn as_source(self) -> DiscoverSource {
+        match self {
+            Self::Wallhaven => DiscoverSource::Wallhaven,
+            Self::Bing => DiscoverSource::Bing,
+            Self::Nasa => DiscoverSource::Nasa,
+            Self::Apod => DiscoverSource::Apod,
+            Self::Wiki => DiscoverSource::Wiki,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShaderSliderKind {
+    Speed,
+    Intensity,
+    Hue,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThumbReq {
+    pub source: DiscoverSource,
+    pub item_id: String,
+    pub url: String,
+    pub w: u32,
+    pub h: u32,
+    pub shader_id: Option<String>,
+    pub preview_strip_url: Option<String>,
+    pub preview_frames: u8,
+    pub custom_feed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum GalleryAction {
     None,
     StartWindowDrag,
@@ -71,8 +125,14 @@ pub enum GalleryAction {
     Close,
     ToggleTheme,
     ToggleLang,
+    SetTab(WorkshopTab),
+    SetCategory(WorkshopCategory),
+    SetMoreSub(MoreSubSource),
+    #[allow(dead_code)]
     SetSource(DiscoverSource),
+    #[allow(dead_code)]
     SetSort(WallhavenSort),
+    #[allow(dead_code)]
     SetCat(WallhavenCat),
     SetQueryAndSearch(String),
     FocusSearch,
@@ -86,6 +146,13 @@ pub enum GalleryAction {
     DownloadSelected,
     SetWallpaperSelected,
     SaveSelectedToLib,
+    UninstallSelected,
+    ImportLocalFile,
+    ToggleFavorite(usize),
+    SetShaderParams {
+        params: ShaderParams,
+        commit: bool,
+    },
     OpenDownloadsDir,
     OpenExternalUrl(&'static str),
     SelectItem(usize),
@@ -96,8 +163,13 @@ pub enum GalleryAction {
 pub struct GallerySnapshot<'a> {
     pub lang: Lang,
     pub is_dark: bool,
+    pub tab: WorkshopTab,
+    pub category: WorkshopCategory,
+    pub more_sub: MoreSubSource,
     pub source: DiscoverSource,
+    #[allow(dead_code)]
     pub sort: WallhavenSort,
+    #[allow(dead_code)]
     pub cat: WallhavenCat,
     pub page: u32,
     pub has_more: bool,
@@ -108,6 +180,9 @@ pub struct GallerySnapshot<'a> {
     pub downloading_id: Option<&'a str>,
     pub batch_done: usize,
     pub batch_total: usize,
+    pub favorites: &'a HashSet<String>,
+    pub installed: &'a HashSet<String>,
+    pub shader_params: ShaderParams,
 }
 
 #[derive(Clone, Copy)]
@@ -399,13 +474,29 @@ impl TextFormats {
 struct HitRegion {
     rect: D2D_RECT_F,
     action: GalleryAction,
+    shader_slider: Option<ShaderSliderKind>,
+    card_key: Option<String>,
 }
 
 struct ThumbEntry {
-    brush: Option<ID2D1BitmapBrush>,
+    brushes: Vec<ID2D1BitmapBrush>,
     w: u32,
     h: u32,
     attempted_area: u32,
+}
+
+impl ThumbEntry {
+    fn brush_at(&self, frame_idx: usize) -> Option<&ID2D1BitmapBrush> {
+        if self.brushes.is_empty() {
+            None
+        } else {
+            self.brushes.get(frame_idx % self.brushes.len())
+        }
+    }
+
+    fn is_animated(&self) -> bool {
+        self.brushes.len() > 1
+    }
 }
 
 struct GalleryLayout {
@@ -480,10 +571,14 @@ pub struct GalleryUi {
     thumbs: HashMap<String, ThumbEntry>,
     queued_thumbs: HashMap<String, (u32, u32)>,
     failed_thumbs: HashSet<String>,
-    pending_thumb_reqs: Vec<(DiscoverSource, String, String, u32, u32)>,
+    pending_thumb_reqs: Vec<ThumbReq>,
     hits: Vec<HitRegion>,
     hover_pos: Option<(f32, f32)>,
     hovered_idx: Option<usize>,
+    hovered_card_key: Option<String>,
+    anim_tick: u32,
+    drag_slider: Option<(ShaderSliderKind, D2D_RECT_F)>,
+    last_shader_params: ShaderParams,
 }
 
 impl GalleryUi {
@@ -539,10 +634,37 @@ impl GalleryUi {
             queued_thumbs: HashMap::new(),
             failed_thumbs: HashSet::new(),
             pending_thumb_reqs: Vec::new(),
-            hits: Vec::with_capacity(96),
+            hits: Vec::with_capacity(128),
             hover_pos: None,
             hovered_idx: None,
+            hovered_card_key: None,
+            anim_tick: 0,
+            drag_slider: None,
+            last_shader_params: ShaderParams::default(),
         }
+    }
+
+    pub fn needs_anim_timer(&self) -> bool {
+        let hov_anim = self
+            .hovered_card_key
+            .as_deref()
+            .and_then(|k| self.thumbs.get(k))
+            .is_some_and(ThumbEntry::is_animated);
+        if hov_anim {
+            return true;
+        }
+        self.selected_idx
+            .and_then(|i| self.item_keys.get(i))
+            .and_then(|k| self.thumbs.get(k))
+            .is_some_and(ThumbEntry::is_animated)
+    }
+
+    pub fn advance_anim(&mut self) -> bool {
+        if !self.needs_anim_timer() {
+            return false;
+        }
+        self.anim_tick = self.anim_tick.wrapping_add(1);
+        true
     }
 
     pub fn is_search_focused(&self) -> bool {
@@ -662,6 +784,7 @@ impl GalleryUi {
         w: u32,
         h: u32,
         pixels: Option<Vec<u8>>,
+        frames: Vec<Vec<u8>>,
     ) -> bool {
         let key = item_key(source, &item_id);
         let req_area = self
@@ -671,54 +794,67 @@ impl GalleryUi {
         let Some(rt) = self.rt.clone() else {
             return false;
         };
-        let brush = pixels
-            .and_then(|px| create_bgra_bitmap(&rt, &px, w, h))
-            .and_then(|bmp| create_bitmap_brush(&rt, &bmp));
+
+        let mut brushes = Vec::new();
+        if !frames.is_empty() {
+            for px in &frames {
+                if let Some(bb) =
+                    create_bgra_bitmap(&rt, px, w, h).and_then(|bmp| create_bitmap_brush(&rt, &bmp))
+                {
+                    brushes.push(bb);
+                }
+            }
+        } else if let Some(px) = pixels {
+            if let Some(bb) =
+                create_bgra_bitmap(&rt, &px, w, h).and_then(|bmp| create_bitmap_brush(&rt, &bmp))
+            {
+                brushes.push(bb);
+            }
+        }
 
         let prev_attempted = self.thumbs.get(&key).map_or(0, |old| old.attempted_area);
         let attempted_area = prev_attempted.max(req_area).max(w.saturating_mul(h));
 
-        match brush {
-            Some(new_brush) => {
-                self.failed_thumbs.remove(&key);
-                let replace = self.thumbs.get(&key).is_none_or(|old| {
-                    old.brush.is_none() || w.saturating_mul(h) >= old.w.saturating_mul(old.h)
-                });
-                if replace {
-                    self.thumbs.insert(
-                        key,
-                        ThumbEntry {
-                            brush: Some(new_brush),
-                            w,
-                            h,
-                            attempted_area,
-                        },
-                    );
-                } else if let Some(entry) = self.thumbs.get_mut(&key) {
-                    entry.attempted_area = attempted_area;
-                }
+        if !brushes.is_empty() {
+            self.failed_thumbs.remove(&key);
+            let replace = self.thumbs.get(&key).is_none_or(|old| {
+                old.brushes.is_empty()
+                    || brushes.len() > old.brushes.len()
+                    || w.saturating_mul(h) >= old.w.saturating_mul(old.h)
+            });
+            if replace {
+                self.thumbs.insert(
+                    key,
+                    ThumbEntry {
+                        brushes,
+                        w,
+                        h,
+                        attempted_area,
+                    },
+                );
+            } else if let Some(entry) = self.thumbs.get_mut(&key) {
+                entry.attempted_area = attempted_area;
             }
-            None => {
-                if let Some(entry) = self.thumbs.get_mut(&key) {
-                    entry.attempted_area = attempted_area;
-                } else {
-                    self.thumbs.insert(
-                        key.clone(),
-                        ThumbEntry {
-                            brush: None,
-                            w,
-                            h,
-                            attempted_area,
-                        },
-                    );
-                }
-                self.failed_thumbs.insert(key);
+        } else {
+            if let Some(entry) = self.thumbs.get_mut(&key) {
+                entry.attempted_area = attempted_area;
+            } else {
+                self.thumbs.insert(
+                    key.clone(),
+                    ThumbEntry {
+                        brushes: Vec::new(),
+                        w,
+                        h,
+                        attempted_area,
+                    },
+                );
             }
+            self.failed_thumbs.insert(key);
         }
         true
     }
 
-    pub fn drain_thumb_requests(&mut self) -> Vec<(DiscoverSource, String, String, u32, u32)> {
+    pub fn drain_thumb_requests(&mut self) -> Vec<ThumbReq> {
         std::mem::take(&mut self.pending_thumb_reqs)
     }
 
@@ -761,22 +897,72 @@ impl GalleryUi {
         self.hits.clear();
         self.hover_pos = None;
         self.hovered_idx = None;
+        self.hovered_card_key = None;
+        self.drag_slider = None;
         self.search_focused = false;
         self.pending_surrogate = None;
     }
 
-    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> bool {
+    fn apply_shader_slider_at(
+        &mut self,
+        kind: ShaderSliderKind,
+        r: &D2D_RECT_F,
+        x: f32,
+    ) -> ShaderParams {
+        let w = (r.right - r.left).max(1.0);
+        let frac = ((x - r.left) / w).clamp(0.0, 1.0);
+        let mut p = self.last_shader_params;
+        match kind {
+            ShaderSliderKind::Speed => p.speed = 0.25 + frac * (2.5 - 0.25),
+            ShaderSliderKind::Intensity => p.intensity = 0.4 + frac * (1.8 - 0.4),
+            ShaderSliderKind::Hue => p.hue_deg = frac * 360.0,
+        }
+        p = p.clamped();
+        self.last_shader_params = p;
+        p
+    }
+
+    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> (Option<GalleryAction>, bool) {
         let (x, y) = self.px_to_dip(x_px, y_px);
         self.hover_pos = Some((x, y));
+        if let Some((kind, r)) = self.drag_slider {
+            let params = self.apply_shader_slider_at(kind, &r, x);
+            return (
+                Some(GalleryAction::SetShaderParams {
+                    params,
+                    commit: false,
+                }),
+                true,
+            );
+        }
         let new_hov = self.hits.iter().rposition(|h| contains(&h.rect, x, y));
-        let dirty = new_hov != self.hovered_idx;
+        let new_card = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.card_key.is_some() && contains(&h.rect, x, y))
+            .and_then(|h| h.card_key.clone());
+        let dirty = new_hov != self.hovered_idx || new_card != self.hovered_card_key;
         self.hovered_idx = new_hov;
-        dirty
+        self.hovered_card_key = new_card;
+        (None, dirty)
+    }
+
+    pub fn on_mouse_up(&mut self, x_px: i32, y_px: i32) -> Option<GalleryAction> {
+        let (kind, r) = self.drag_slider.take()?;
+        let (x, _) = self.px_to_dip(x_px, y_px);
+        let params = self.apply_shader_slider_at(kind, &r, x);
+        Some(GalleryAction::SetShaderParams {
+            params,
+            commit: true,
+        })
     }
 
     pub fn on_mouse_leave(&mut self) -> bool {
         self.hover_pos = None;
-        self.hovered_idx.take().is_some()
+        let a = self.hovered_idx.take().is_some();
+        let b = self.hovered_card_key.take().is_some();
+        a || b
     }
 
     pub fn on_mouse_wheel(&mut self, delta: i32) -> bool {
@@ -795,12 +981,25 @@ impl GalleryUi {
             .iter()
             .rev()
             .find(|h| contains(&h.rect, x, y))
-            .map(|h| h.action.clone());
+            .map(|h| (h.action.clone(), h.shader_slider, h.rect));
 
-        let Some(action) = hit else {
+        let Some((action, slider_kind, hit_rect)) = hit else {
             let focus_dirty = self.clear_search_focus();
             return (GalleryAction::StartWindowDrag, focus_dirty);
         };
+
+        if let Some(kind) = slider_kind {
+            self.clear_search_focus();
+            self.drag_slider = Some((kind, hit_rect));
+            let params = self.apply_shader_slider_at(kind, &hit_rect, x);
+            return (
+                GalleryAction::SetShaderParams {
+                    params,
+                    commit: false,
+                },
+                true,
+            );
+        }
 
         if matches!(action, GalleryAction::FocusSearch) {
             let dirty = !self.search_focused;
@@ -875,6 +1074,7 @@ impl GalleryUi {
         let sz = unsafe { rt.GetSize() };
         self.last_w = sz.width;
         self.last_h = sz.height;
+        self.last_shader_params = snap.shader_params;
         let layout = compute_layout(sz.width, sz.height);
 
         self.sync_items(snap.items, &layout);
@@ -1011,7 +1211,8 @@ impl GalleryUi {
     }
 
     fn maybe_queue_thumb(&mut self, item: &DiscoverItem, req_w: u32, req_h: u32) {
-        if item.thumb_url.is_empty() {
+        let has_shader = item.meta.shader_id.is_some();
+        if item.thumb_url.is_empty() && !has_shader {
             return;
         }
         let key = item_key(item.source, &item.id);
@@ -1020,7 +1221,7 @@ impl GalleryUi {
         }
         let req_area = req_w.saturating_mul(req_h);
         if let Some(entry) = self.thumbs.get(&key) {
-            if entry.brush.is_none() || entry.attempted_area >= req_area {
+            if entry.brushes.is_empty() || entry.attempted_area >= req_area {
                 return;
             }
         }
@@ -1030,13 +1231,17 @@ impl GalleryUi {
             }
         }
         self.queued_thumbs.insert(key, (req_w, req_h));
-        self.pending_thumb_reqs.push((
-            item.source,
-            item.id.clone(),
-            item.thumb_url.clone(),
-            req_w,
-            req_h,
-        ));
+        self.pending_thumb_reqs.push(ThumbReq {
+            source: item.source,
+            item_id: item.id.clone(),
+            url: item.thumb_url.clone(),
+            w: req_w,
+            h: req_h,
+            shader_id: item.meta.shader_id.clone(),
+            preview_strip_url: item.meta.preview_strip_url.clone(),
+            preview_frames: item.meta.preview_frames,
+            custom_feed: item.meta.custom_feed,
+        });
     }
 
     fn ensure_target(&mut self) -> Result<()> {
@@ -1249,7 +1454,7 @@ impl GalleryUi {
             th.accent,
         );
 
-        // Right controls: Theme | Lang | divider | Min | Close
+        // Right controls: Import | Theme | Lang | divider | Min | Close
         let r_cls = rrect(bar.right - 38.0, cy - 15.0, bar.right - 8.0, cy + 15.0, 9.0);
         let r_min = rrect(
             bar.right - 72.0,
@@ -1273,6 +1478,37 @@ impl GalleryUi {
             cy + 15.0,
             9.0,
         );
+        let imp_w = (self.measure_text_w(ctx.s.ws_import, &ctx.fonts.seg, 96.0) + 18.0).max(58.0);
+        let r_imp = rrect(
+            r_theme.rect.left - 8.0 - imp_w,
+            cy - 15.0,
+            r_theme.rect.left - 8.0,
+            cy + 15.0,
+            9.0,
+        );
+        let imp_hov = self.is_hovered(&r_imp.rect);
+        fill_rrect(
+            ctx.rt,
+            ctx.brush,
+            r_imp,
+            if imp_hov { th.accent_soft } else { th.track },
+        );
+        stroke_rrect(
+            ctx.rt,
+            ctx.brush,
+            r_imp,
+            if imp_hov { th.accent } else { th.divider },
+            0.9,
+        );
+        draw_text(
+            ctx.rt,
+            ctx.brush,
+            ctx.s.ws_import,
+            &ctx.fonts.seg,
+            r_imp.rect,
+            if imp_hov { th.accent } else { th.ink_soft },
+        );
+        push_hit(hits, r_imp.rect, GalleryAction::ImportLocalFile);
 
         let th_hov = self.is_hovered(&r_theme.rect);
         fill_rrect(
@@ -1347,8 +1583,8 @@ impl GalleryUi {
         push_hit(hits, r_cls.rect, GalleryAction::Close);
 
         // Search input (370 DIPs target, clamped cleanly between title and right controls)
-        let left_limit = count_rr.rect.right + 20.0;
-        let right_limit = r_theme.rect.left - 18.0;
+        let left_limit = count_rr.rect.right + 16.0;
+        let right_limit = r_imp.rect.left - 16.0;
         let avail = (right_limit - left_limit).max(160.0);
         let search_w = avail.min(370.0);
         let sx = left_limit + (avail - search_w) * 0.5;
@@ -1448,20 +1684,20 @@ impl GalleryUi {
         let th = ctx.th;
         let s = ctx.s;
 
-        // Left: 7 source chips inside capsule
-        let sources = [
-            (DiscoverSource::All, s.gal_all),
-            (DiscoverSource::Wallhaven, s.disc_wallhaven),
-            (DiscoverSource::Bing, s.disc_bing),
-            (DiscoverSource::Nasa, s.disc_nasa),
-            (DiscoverSource::Apod, s.gal_apod),
-            (DiscoverSource::Video, s.disc_video),
-            (DiscoverSource::Wiki, s.disc_wiki),
+        // Left: 7 Workshop tabs inside capsule (animated-first)
+        let tabs = [
+            (WorkshopTab::Featured, s.ws_tab_featured),
+            (WorkshopTab::Video, s.ws_tab_video),
+            (WorkshopTab::Shaders, s.ws_tab_shaders),
+            (WorkshopTab::Anime, s.ws_tab_anime),
+            (WorkshopTab::Photos, s.ws_tab_photos),
+            (WorkshopTab::Favorites, s.ws_tab_favorites),
+            (WorkshopTab::More, s.ws_tab_more),
         ];
         let mut widths = [0.0f32; 7];
         let mut total_w = 4.0f32;
-        for (i, (_, label)) in sources.iter().enumerate() {
-            let w = (self.measure_text_w(label, &ctx.fonts.seg, 120.0) + 18.0).max(46.0);
+        for (i, (_, label)) in tabs.iter().enumerate() {
+            let w = (self.measure_text_w(label, &ctx.fonts.seg, 120.0) + 16.0).max(44.0);
             widths[i] = w;
             total_w += w;
         }
@@ -1473,9 +1709,9 @@ impl GalleryUi {
             th.track,
         );
         let mut x = sx0 + 2.0;
-        for (i, (src, label)) in sources.iter().enumerate() {
+        for (i, (tab, label)) in tabs.iter().enumerate() {
             let cr = rrect(x, cy - 12.0, x + widths[i], cy + 12.0, 12.0);
-            let active = ctx.snap.source == *src;
+            let active = ctx.snap.tab == *tab;
             if active {
                 fill_rrect(ctx.rt, ctx.brush, cr, th.pill_active);
             } else if self.is_hovered(&cr.rect) {
@@ -1493,84 +1729,120 @@ impl GalleryUi {
                     th.ink_soft
                 },
             );
-            push_hit(hits, cr.rect, GalleryAction::SetSource(*src));
+            push_hit(hits, cr.rect, GalleryAction::SetTab(*tab));
             x += widths[i];
         }
 
-        // Right: Wallhaven/All Sort+Cat pills, or 5 quick-search suggestion chips
-        let right_min_x = sx0 + total_w + 14.0;
-        if matches!(
-            ctx.snap.source,
-            DiscoverSource::Wallhaven | DiscoverSource::All
-        ) {
-            let cats = [
-                (WallhavenCat::All, s.gal_cat_all),
-                (WallhavenCat::General, s.gal_cat_gen),
-                (WallhavenCat::Anime, s.gal_cat_anime),
-            ];
-            let cat_end = bar.right - 8.0;
-            let cat_start = self.draw_chip_capsule_right(
-                ctx,
-                cat_end,
-                cy,
-                right_min_x,
-                &cats.map(|(c, l)| (l, ctx.snap.cat == c, GalleryAction::SetCat(c))),
-                hits,
-            );
-            let sorts = [
-                (WallhavenSort::Toplist, s.gal_sort_top),
-                (WallhavenSort::DateAdded, s.gal_sort_new),
-                (WallhavenSort::Favorites, s.gal_sort_fav),
-                (WallhavenSort::Random, s.gal_sort_rand),
-            ];
-            self.draw_chip_capsule_right(
-                ctx,
-                cat_start - 8.0,
-                cy,
-                right_min_x,
-                &sorts.map(|(st, l)| (l, ctx.snap.sort == st, GalleryAction::SetSort(st))),
-                hits,
-            );
-        } else {
-            let tags = quick_search_tags(ctx.snap.source, ctx.snap.lang);
-            let mut tx = bar.right - 8.0;
-            for &(label, kw) in tags.iter().rev() {
-                let tw = (self.measure_text_w(label, &ctx.fonts.seg, 120.0) + 18.0).max(48.0);
-                let l = tx - tw;
-                if l < right_min_x {
-                    break;
-                }
-                let tr = rrect(l, cy - 12.0, tx, cy + 12.0, 12.0);
-                let active = self.query.trim().eq_ignore_ascii_case(kw);
-                fill_rrect(
-                    ctx.rt,
-                    ctx.brush,
-                    tr,
+        // Right: context-aware pills (Categories / Sort / More sub-sources)
+        let right_min_x = sx0 + total_w + 10.0;
+        match ctx.snap.tab {
+            WorkshopTab::Featured | WorkshopTab::Video | WorkshopTab::Shaders => {
+                let cats = [
+                    (WorkshopCategory::All, s.ws_cat_all),
+                    (WorkshopCategory::Anime, s.ws_cat_anime),
+                    (WorkshopCategory::Cyberpunk, s.ws_cat_cyber),
+                    (WorkshopCategory::Space, s.ws_cat_space),
+                    (WorkshopCategory::Nature, s.ws_cat_nature),
+                    (WorkshopCategory::Lofi, s.ws_cat_lofi),
+                    (WorkshopCategory::Minimal, s.ws_cat_minimal),
+                    (WorkshopCategory::Abstract, s.ws_cat_abstract),
+                ];
+                let mut cx_r = bar.right - 8.0;
+                for &(cat, label) in cats.iter().rev() {
+                    let cw = (self.measure_text_w(label, &ctx.fonts.seg, 96.0) + 14.0).max(38.0);
+                    let cl = cx_r - cw;
+                    if cl < right_min_x {
+                        break;
+                    }
+                    let cr = rrect(cl, cy - 12.0, cx_r, cy + 12.0, 12.0);
+                    let active = ctx.snap.category == cat;
+                    fill_rrect(
+                        ctx.rt,
+                        ctx.brush,
+                        cr,
+                        if active {
+                            th.accent_soft
+                        } else if self.is_hovered(&cr.rect) {
+                            th.hover
+                        } else {
+                            th.track
+                        },
+                    );
                     if active {
-                        th.accent_soft
-                    } else if self.is_hovered(&tr.rect) {
-                        th.hover
-                    } else {
-                        th.track
-                    },
-                );
-                if active {
-                    stroke_rrect(ctx.rt, ctx.brush, tr, th.accent, 1.0);
+                        stroke_rrect(ctx.rt, ctx.brush, cr, th.accent, 1.0);
+                    }
+                    draw_text(
+                        ctx.rt,
+                        ctx.brush,
+                        label,
+                        &ctx.fonts.seg,
+                        cr.rect,
+                        if active { th.accent } else { th.ink_soft },
+                    );
+                    push_hit(hits, cr.rect, GalleryAction::SetCategory(cat));
+                    cx_r = cl - 4.0;
                 }
-                draw_text(
-                    ctx.rt,
-                    ctx.brush,
-                    label,
-                    &ctx.fonts.seg,
-                    tr.rect,
-                    if active { th.accent } else { th.ink_soft },
-                );
-                push_hit(
+            }
+            WorkshopTab::More => {
+                let subs = [
+                    (MoreSubSource::Wallhaven, s.disc_wallhaven),
+                    (MoreSubSource::Bing, s.disc_bing),
+                    (MoreSubSource::Nasa, s.disc_nasa),
+                    (MoreSubSource::Apod, s.gal_apod),
+                    (MoreSubSource::Wiki, s.disc_wiki),
+                ];
+                self.draw_chip_capsule_right(
+                    ctx,
+                    bar.right - 8.0,
+                    cy,
+                    right_min_x,
+                    &subs.map(|(sub, l)| {
+                        (l, ctx.snap.more_sub == sub, GalleryAction::SetMoreSub(sub))
+                    }),
                     hits,
-                    tr.rect,
-                    GalleryAction::SetQueryAndSearch(kw.to_string()),
                 );
-                tx = l - 6.0;
+            }
+            WorkshopTab::Anime | WorkshopTab::Photos | WorkshopTab::Favorites => {
+                let tags = quick_search_tags(ctx.snap.source, ctx.snap.lang);
+                let mut tx = bar.right - 8.0;
+                for &(label, kw) in tags.iter().rev() {
+                    let tw = (self.measure_text_w(label, &ctx.fonts.seg, 120.0) + 18.0).max(48.0);
+                    let l = tx - tw;
+                    if l < right_min_x {
+                        break;
+                    }
+                    let tr = rrect(l, cy - 12.0, tx, cy + 12.0, 12.0);
+                    let active = self.query.trim().eq_ignore_ascii_case(kw);
+                    fill_rrect(
+                        ctx.rt,
+                        ctx.brush,
+                        tr,
+                        if active {
+                            th.accent_soft
+                        } else if self.is_hovered(&tr.rect) {
+                            th.hover
+                        } else {
+                            th.track
+                        },
+                    );
+                    if active {
+                        stroke_rrect(ctx.rt, ctx.brush, tr, th.accent, 1.0);
+                    }
+                    draw_text(
+                        ctx.rt,
+                        ctx.brush,
+                        label,
+                        &ctx.fonts.seg,
+                        tr.rect,
+                        if active { th.accent } else { th.ink_soft },
+                    );
+                    push_hit(
+                        hits,
+                        tr.rect,
+                        GalleryAction::SetQueryAndSearch(kw.to_string()),
+                    );
+                    tx = l - 6.0;
+                }
             }
         }
     }
@@ -1691,6 +1963,8 @@ impl GalleryUi {
             (ctx.s.disc_loading, false)
         } else if let Some(err) = ctx.snap.error {
             (discover_error_text(err, ctx.s), true)
+        } else if ctx.snap.tab == WorkshopTab::Favorites {
+            (ctx.s.ws_fav_empty, false)
         } else {
             (ctx.s.disc_empty, false)
         };
@@ -1862,9 +2136,18 @@ impl GalleryUi {
             let cr = rrect(x, y, x + cw, y + ch, 10.0);
 
             let key = item_key(item.source, &item.id);
-            let thumb_brush = self.thumbs.get(&key).and_then(|e| e.brush.as_ref());
+            let is_hov_card = self.hovered_card_key.as_deref() == Some(key.as_str());
+            let frame_idx = if is_hov_card {
+                self.anim_tick as usize
+            } else {
+                0
+            };
+            let thumb_brush = self.thumbs.get(&key).and_then(|e| e.brush_at(frame_idx));
             let selected = self.selected_idx == Some(i);
             let checked = self.checked_ids.contains(&key);
+            let favorited = ctx.snap.favorites.contains(&key);
+            let is_builtin_shader = item.meta.shader_id.is_some();
+            let is_installed = is_builtin_shader || ctx.snap.installed.contains(&key);
             let downloading = ctx.snap.downloading_id == Some(item.id.as_str());
             let hov = self.is_hovered(&cr.rect);
 
@@ -1904,8 +2187,21 @@ impl GalleryUi {
                 rgba(0xFF, 0xFF, 0xFF, 0.96),
             );
 
-            // Top-left resolution / VIDEO badge
-            if item.is_video {
+            // Top-left type / resolution badge + optional Installed ✓ pill
+            let mut badge_right = x + 6.0;
+            if item.meta.kind == WorkshopKind::Shader {
+                let br = rrect(x + 6.0, y + 6.0, x + 56.0, y + 23.0, 8.5);
+                fill_rrect(ctx.rt, ctx.brush, br, rgba(16, 108, 128, 0.86));
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    "SHADER",
+                    &ctx.fonts.micro,
+                    br.rect,
+                    rgb(0xFF, 0xFF, 0xFF),
+                );
+                badge_right = br.rect.right;
+            } else if item.is_video {
                 let br = rrect(x + 6.0, y + 6.0, x + 54.0, y + 23.0, 8.5);
                 fill_rrect(ctx.rt, ctx.brush, br, rgba(10, 12, 18, 0.72));
                 self.draw_small_play(ctx, x + 15.0, y + 14.5, th.accent);
@@ -1917,6 +2213,7 @@ impl GalleryUi {
                     rect(x + 19.0, y + 6.0, x + 52.0, y + 23.0),
                     rgb(0xFF, 0xFF, 0xFF),
                 );
+                badge_right = br.rect.right;
             } else if item.width > 0 && item.height > 0 {
                 let res = compact_res_badge(item.width, item.height);
                 let bw = (self.measure_text_w(&res, &ctx.fonts.micro, 80.0) + 12.0).max(34.0);
@@ -1930,6 +2227,25 @@ impl GalleryUi {
                     br.rect,
                     rgba(0xFF, 0xFF, 0xFF, 0.92),
                 );
+                badge_right = br.rect.right;
+            }
+            if is_installed && !is_builtin_shader {
+                let ir_b = rrect(
+                    badge_right + 4.0,
+                    y + 6.0,
+                    badge_right + 22.0,
+                    y + 23.0,
+                    8.5,
+                );
+                fill_rrect(ctx.rt, ctx.brush, ir_b, th.status_ok_soft);
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    "✓",
+                    &ctx.fonts.micro,
+                    ir_b.rect,
+                    th.status_ok,
+                );
             }
 
             if downloading {
@@ -1939,11 +2255,21 @@ impl GalleryUi {
                 fill_circle(ctx.rt, ctx.brush, pcx, pcy, 12.0, th.accent_soft);
                 stroke_circle(ctx.rt, ctx.brush, pcx, pcy, 12.0, th.accent, 1.5);
                 fill_circle(ctx.rt, ctx.brush, pcx, pcy, 4.0, th.accent);
+                let prog_bar = rrect(x + 12.0, y + ch - 30.0, x + cw - 12.0, y + ch - 26.0, 2.0);
+                fill_rrect(ctx.rt, ctx.brush, prog_bar, rgba(0xFF, 0xFF, 0xFF, 0.2));
+                let pulse = 0.25 + ((self.anim_tick % 6) as f32) * 0.14;
+                let prog_fill = rrect(
+                    prog_bar.rect.left,
+                    prog_bar.rect.top,
+                    prog_bar.rect.left
+                        + (prog_bar.rect.right - prog_bar.rect.left) * pulse.min(0.95),
+                    prog_bar.rect.bottom,
+                    2.0,
+                );
+                fill_rrect(ctx.rt, ctx.brush, prog_fill, th.accent);
             }
 
-            let (bcol, bw) = if downloading {
-                (th.accent, 2.0)
-            } else if selected {
+            let (bcol, bw) = if downloading || selected {
                 (th.accent, 2.2)
             } else if checked {
                 (th.accent, 1.6)
@@ -1955,47 +2281,103 @@ impl GalleryUi {
             stroke_rrect(ctx.rt, ctx.brush, cr, bcol, bw);
 
             if let Some(hit_r) = intersect_rect(cr.rect, clip) {
-                push_hit(hits, hit_r, GalleryAction::SelectItem(i));
+                hits.push(HitRegion {
+                    rect: hit_r,
+                    action: GalleryAction::SelectItem(i),
+                    shader_slider: None,
+                    card_key: Some(key.clone()),
+                });
             }
 
-            // Top-right 24x24 checkbox hit target (pushed after tile hit so it wins clicks)
-            let cb_hit = rect(x + cw - 28.0, y + 4.0, x + cw - 4.0, y + 28.0);
-            let cb_hov = self.is_hovered(&cb_hit);
-            let ccx = (cb_hit.left + cb_hit.right) * 0.5;
-            let ccy = (cb_hit.top + cb_hit.bottom) * 0.5;
-            let vis = rrect(ccx - 9.0, ccy - 9.0, ccx + 9.0, ccy + 9.0, 5.5);
-            if checked {
-                fill_rrect(ctx.rt, ctx.brush, vis, th.accent);
-                self.draw_check_glyph(ctx, ccx, ccy, rgb(0xFF, 0xFF, 0xFF));
+            // Top-right ★ Favorite star toggle
+            let star_right = if is_builtin_shader {
+                x + cw - 5.0
             } else {
+                x + cw - 28.0
+            };
+            let fav_hit = rect(star_right - 22.0, y + 4.0, star_right, y + 26.0);
+            let fav_hov = self.is_hovered(&fav_hit);
+            let fcx = (fav_hit.left + fav_hit.right) * 0.5;
+            let fcy = (fav_hit.top + fav_hit.bottom) * 0.5;
+            if favorited || hov || fav_hov {
+                let fvis = rrect(fcx - 9.0, fcy - 9.0, fcx + 9.0, fcy + 9.0, 5.5);
                 fill_rrect(
                     ctx.rt,
                     ctx.brush,
-                    vis,
-                    if cb_hov {
-                        rgba(10, 12, 18, 0.72)
-                    } else if hov {
-                        rgba(10, 12, 18, 0.52)
+                    fvis,
+                    if fav_hov {
+                        rgba(10, 12, 18, 0.78)
                     } else {
-                        rgba(10, 12, 18, 0.30)
+                        rgba(10, 12, 18, 0.44)
                     },
                 );
-                stroke_rrect(
+                draw_text(
                     ctx.rt,
                     ctx.brush,
-                    vis,
-                    if cb_hov {
+                    if favorited { "★" } else { "☆" },
+                    &ctx.fonts.micro,
+                    fvis.rect,
+                    if favorited {
                         th.accent
-                    } else if hov {
-                        rgba(0xFF, 0xFF, 0xFF, 0.88)
                     } else {
-                        rgba(0xFF, 0xFF, 0xFF, 0.45)
+                        rgba(0xFF, 0xFF, 0xFF, 0.88)
                     },
-                    1.2,
                 );
             }
-            if let Some(hit_cb) = intersect_rect(cb_hit, clip) {
-                push_hit(hits, hit_cb, GalleryAction::ToggleCheckItem(i));
+            if let Some(hit_f) = intersect_rect(fav_hit, clip) {
+                hits.push(HitRegion {
+                    rect: hit_f,
+                    action: GalleryAction::ToggleFavorite(i),
+                    shader_slider: None,
+                    card_key: Some(key.clone()),
+                });
+            }
+
+            if !is_builtin_shader {
+                // Top-right 24x24 checkbox hit target (pushed after tile hit so it wins clicks)
+                let cb_hit = rect(x + cw - 28.0, y + 4.0, x + cw - 4.0, y + 28.0);
+                let cb_hov = self.is_hovered(&cb_hit);
+                let ccx = (cb_hit.left + cb_hit.right) * 0.5;
+                let ccy = (cb_hit.top + cb_hit.bottom) * 0.5;
+                let vis = rrect(ccx - 9.0, ccy - 9.0, ccx + 9.0, ccy + 9.0, 5.5);
+                if checked {
+                    fill_rrect(ctx.rt, ctx.brush, vis, th.accent);
+                    self.draw_check_glyph(ctx, ccx, ccy, rgb(0xFF, 0xFF, 0xFF));
+                } else {
+                    fill_rrect(
+                        ctx.rt,
+                        ctx.brush,
+                        vis,
+                        if cb_hov {
+                            rgba(10, 12, 18, 0.72)
+                        } else if hov {
+                            rgba(10, 12, 18, 0.52)
+                        } else {
+                            rgba(10, 12, 18, 0.30)
+                        },
+                    );
+                    stroke_rrect(
+                        ctx.rt,
+                        ctx.brush,
+                        vis,
+                        if cb_hov {
+                            th.accent
+                        } else if hov {
+                            rgba(0xFF, 0xFF, 0xFF, 0.88)
+                        } else {
+                            rgba(0xFF, 0xFF, 0xFF, 0.45)
+                        },
+                        1.2,
+                    );
+                }
+                if let Some(hit_cb) = intersect_rect(cb_hit, clip) {
+                    hits.push(HitRegion {
+                        rect: hit_cb,
+                        action: GalleryAction::ToggleCheckItem(i),
+                        shader_slider: None,
+                        card_key: Some(key),
+                    });
+                }
             }
         }
     }
@@ -2015,7 +2397,15 @@ impl GalleryUi {
         let selected_item = self.selected_idx.and_then(|i| ctx.snap.items.get(i));
         if let Some(item) = selected_item {
             let key = item_key(item.source, &item.id);
-            let thumb = self.thumbs.get(&key).and_then(|e| e.brush.as_ref());
+            let thumb = self
+                .thumbs
+                .get(&key)
+                .and_then(|e| e.brush_at(self.anim_tick as usize));
+            let is_shader = item.meta.kind == WorkshopKind::Shader;
+            let is_builtin_shader = item.meta.shader_id.is_some();
+            let favorited = ctx.snap.favorites.contains(&key);
+            let installed_local = !is_builtin_shader && ctx.snap.installed.contains(&key);
+
             if !draw_brush_cover_in_rrect(ctx.rt, thumb, img_rr) {
                 fill_rrect(ctx.rt, ctx.brush, img_rr, th.card_empty);
                 draw_text(
@@ -2032,7 +2422,18 @@ impl GalleryUi {
                 );
             }
             stroke_rrect(ctx.rt, ctx.brush, img_rr, th.rim_outer, 1.0);
-            if item.is_video {
+            if is_shader {
+                let badge = rrect(ix + 8.0, pp.top + 20.0, ix + 60.0, pp.top + 38.0, 9.0);
+                fill_rrect(ctx.rt, ctx.brush, badge, rgba(16, 108, 128, 0.88));
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    "SHADER",
+                    &ctx.fonts.micro,
+                    badge.rect,
+                    rgb(0xFF, 0xFF, 0xFF),
+                );
+            } else if item.is_video {
                 let badge = rrect(ix + 8.0, pp.top + 20.0, ix + 58.0, pp.top + 38.0, 9.0);
                 fill_rrect(ctx.rt, ctx.brush, badge, rgba(10, 12, 18, 0.72));
                 self.draw_small_play(ctx, ix + 17.5, pp.top + 29.0, th.accent);
@@ -2046,20 +2447,35 @@ impl GalleryUi {
                 );
             }
 
-            let mut y = img_rr.rect.bottom + 12.0;
+            let mut y = img_rr.rect.bottom + 8.0;
             draw_text(
                 ctx.rt,
                 ctx.brush,
                 &item.title,
                 &ctx.fonts.preview_title,
-                rect(ix, y, ir, y + 52.0),
+                rect(ix, y, ir, y + (if is_shader { 20.0 } else { 34.0 })),
                 th.ink,
             );
-            y += 56.0;
+            y += if is_shader { 22.0 } else { 36.0 };
+
+            let author_txt = if !item.meta.author.is_empty() {
+                format!("by {}", item.meta.author)
+            } else {
+                source_label(item.source, ctx.s).to_string()
+            };
+            draw_text(
+                ctx.rt,
+                ctx.brush,
+                &author_txt,
+                &ctx.fonts.body,
+                rect(ix, y, ir, y + 14.0),
+                th.ink_muted,
+            );
+            y += 17.0;
 
             let src_txt = source_label(item.source, ctx.s);
-            let sw = (self.measure_text_w(src_txt, &ctx.fonts.micro, 120.0) + 16.0).max(48.0);
-            let src_rr = rrect(ix, y, ix + sw, y + 21.0, 10.5);
+            let sw = (self.measure_text_w(src_txt, &ctx.fonts.micro, 120.0) + 14.0).max(44.0);
+            let src_rr = rrect(ix, y, ix + sw, y + 18.0, 9.0);
             fill_rrect(ctx.rt, ctx.brush, src_rr, th.accent_soft);
             draw_text(
                 ctx.rt,
@@ -2070,39 +2486,183 @@ impl GalleryUi {
                 th.accent,
             );
 
-            let type_txt = media_type_label(item.is_video, ctx.snap.lang);
-            let tw = (self.measure_text_w(type_txt, &ctx.fonts.micro, 80.0) + 16.0).max(44.0);
-            let type_rr = rrect(ix + sw + 6.0, y, ix + sw + 6.0 + tw, y + 21.0, 10.5);
-            fill_rrect(ctx.rt, ctx.brush, type_rr, th.track);
-            draw_text(
-                ctx.rt,
-                ctx.brush,
-                type_txt,
-                &ctx.fonts.micro,
-                type_rr.rect,
-                th.ink_soft,
-            );
-            y += 28.0;
+            let mut chip_x = ix + sw + 6.0;
+            if item.meta.category != WorkshopCategory::All {
+                let ct = category_label(item.meta.category, ctx.s);
+                let cw = (self.measure_text_w(ct, &ctx.fonts.micro, 90.0) + 12.0).max(40.0);
+                let c_rr = rrect(chip_x, y, (chip_x + cw).min(ir), y + 18.0, 9.0);
+                fill_rrect(ctx.rt, ctx.brush, c_rr, th.track);
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    ct,
+                    &ctx.fonts.micro,
+                    c_rr.rect,
+                    th.ink_soft,
+                );
+                chip_x = c_rr.rect.right + 6.0;
+            }
+            if is_builtin_shader || installed_local {
+                let inst_w = (self.measure_text_w(ctx.s.ws_installed, &ctx.fonts.micro, 72.0)
+                    + 12.0)
+                    .max(40.0);
+                if chip_x + inst_w <= ir {
+                    let i_rr = rrect(chip_x, y, chip_x + inst_w, y + 18.0, 9.0);
+                    fill_rrect(ctx.rt, ctx.brush, i_rr, th.status_ok_soft);
+                    draw_text(
+                        ctx.rt,
+                        ctx.brush,
+                        ctx.s.ws_installed,
+                        &ctx.fonts.micro,
+                        i_rr.rect,
+                        th.status_ok,
+                    );
+                }
+            }
+            y += 21.0;
 
-            let res_txt = if item.width > 0 && item.height > 0 {
-                format!("{} × {}", item.width, item.height)
+            let meta_line = if is_shader {
+                let sz = format_size_compact(item.meta.size_bytes);
+                if sz.is_empty() {
+                    "HLSL · 60 FPS".to_string()
+                } else {
+                    format!("HLSL · 60 FPS · {sz}")
+                }
             } else {
-                "—".to_string()
+                let res = if item.width > 0 && item.height > 0 {
+                    format!("{} × {}", item.width, item.height)
+                } else {
+                    media_type_label(item.is_video, ctx.snap.lang).to_string()
+                };
+                let sz = format_size_compact(item.meta.size_bytes);
+                if sz.is_empty() {
+                    res
+                } else {
+                    format!("{res} · {sz}")
+                }
             };
             draw_text(
                 ctx.rt,
                 ctx.brush,
-                &res_txt,
+                &meta_line,
                 &ctx.fonts.body,
-                rect(ix, y, ir, y + 20.0),
+                rect(ix, y, ir, y + 15.0),
                 th.ink_muted,
             );
-            y += 26.0;
+            y += 18.0;
+
+            // Live interactive Shader sliders (shown for Shader items)
+            if is_shader {
+                fill_rect(ctx.rt, ctx.brush, rect(ix, y, ir, y + 1.0), th.divider);
+                y += 6.0;
+                let sp = ctx.snap.shader_params;
+                let speed_frac = ((sp.speed - 0.25) / (2.5 - 0.25)).clamp(0.0, 1.0);
+                let int_frac = ((sp.intensity - 0.4) / (1.8 - 0.4)).clamp(0.0, 1.0);
+                let hue_frac = (sp.hue_deg / 360.0).clamp(0.0, 1.0);
+
+                for (kind, label, val_txt, frac) in [
+                    (
+                        ShaderSliderKind::Speed,
+                        ctx.s.ws_shader_speed,
+                        format!("{:.2}×", sp.speed),
+                        speed_frac,
+                    ),
+                    (
+                        ShaderSliderKind::Intensity,
+                        ctx.s.ws_shader_intensity,
+                        format!("{:.2}", sp.intensity),
+                        int_frac,
+                    ),
+                    (
+                        ShaderSliderKind::Hue,
+                        ctx.s.ws_shader_hue,
+                        format!("{:.0}°", sp.hue_deg),
+                        hue_frac,
+                    ),
+                ] {
+                    draw_text(
+                        ctx.rt,
+                        ctx.brush,
+                        label,
+                        &ctx.fonts.card_title,
+                        rect(ix, y, ix + 96.0, y + 13.0),
+                        th.ink_soft,
+                    );
+                    draw_text(
+                        ctx.rt,
+                        ctx.brush,
+                        &val_txt,
+                        &ctx.fonts.micro,
+                        rect(ir - 54.0, y, ir, y + 13.0),
+                        th.accent,
+                    );
+                    y += 13.0;
+                    let tr = rect(ix, y, ir, y + 10.0);
+                    let bar_r = rrect(ix, y + 3.0, ir, y + 7.0, 2.0);
+                    fill_rrect(ctx.rt, ctx.brush, bar_r, th.track);
+                    let fill_x = ix + (ir - ix) * frac;
+                    fill_rrect(
+                        ctx.rt,
+                        ctx.brush,
+                        rrect(ix, y + 3.0, fill_x.max(ix + 2.0), y + 7.0, 2.0),
+                        th.accent,
+                    );
+                    fill_circle(ctx.rt, ctx.brush, fill_x, y + 5.0, 4.5, th.pill_active);
+                    stroke_circle(ctx.rt, ctx.brush, fill_x, y + 5.0, 4.5, th.accent, 1.3);
+                    hits.push(HitRegion {
+                        rect: tr,
+                        action: GalleryAction::None,
+                        shader_slider: Some(kind),
+                        card_key: None,
+                    });
+                    y += 13.0;
+                }
+
+                let m_btn = rrect(ix, y + 1.0, ir, y + 21.0, 7.5);
+                fill_rrect(
+                    ctx.rt,
+                    ctx.brush,
+                    m_btn,
+                    if sp.mouse_reactive {
+                        th.accent_soft
+                    } else {
+                        th.track
+                    },
+                );
+                if sp.mouse_reactive {
+                    stroke_rrect(ctx.rt, ctx.brush, m_btn, th.accent, 0.9);
+                }
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    ctx.s.ws_shader_mouse,
+                    &ctx.fonts.micro,
+                    m_btn.rect,
+                    if sp.mouse_reactive {
+                        th.accent
+                    } else {
+                        th.ink_soft
+                    },
+                );
+                let toggled = ShaderParams {
+                    mouse_reactive: !sp.mouse_reactive,
+                    ..sp
+                };
+                push_hit(
+                    hits,
+                    m_btn.rect,
+                    GalleryAction::SetShaderParams {
+                        params: toggled,
+                        commit: true,
+                    },
+                );
+                y += 26.0;
+            }
 
             fill_rect(ctx.rt, ctx.brush, rect(ix, y, ir, y + 1.0), th.divider);
-            y += 12.0;
+            y += 7.0;
 
-            let b1 = rrect(ix, y, ir, y + 34.0, 10.0);
+            let b1 = rrect(ix, y, ir, y + 29.0, 9.0);
             let b1_hov = self.is_hovered(&b1.rect);
             fill_rrect(
                 ctx.rt,
@@ -2117,48 +2677,113 @@ impl GalleryUi {
             draw_text(
                 ctx.rt,
                 ctx.brush,
-                ctx.s.gal_set_wall,
+                if is_builtin_shader || installed_local {
+                    ctx.s.ws_apply_now
+                } else {
+                    ctx.s.gal_set_wall
+                },
                 &ctx.fonts.btn,
                 b1.rect,
                 th.accent_ink,
             );
             push_hit(hits, b1.rect, GalleryAction::SetWallpaperSelected);
-            y += 42.0;
+            y += 35.0;
 
-            let b2 = rrect(ix, y, ir, y + 32.0, 10.0);
-            let b2_hov = self.is_hovered(&b2.rect);
+            // Secondary row: Favorite ★ + Save/Uninstall
+            let half = (iw - 6.0) * 0.5;
+            let fav_btn = rrect(ix, y, ix + half, y + 26.0, 8.0);
             fill_rrect(
                 ctx.rt,
                 ctx.brush,
-                b2,
-                if b2_hov { th.hover } else { th.track },
+                fav_btn,
+                if favorited {
+                    th.accent_soft
+                } else if self.is_hovered(&fav_btn.rect) {
+                    th.hover
+                } else {
+                    th.track
+                },
             );
-            stroke_rrect(ctx.rt, ctx.brush, b2, th.rim_inner, 0.9);
-            draw_text(
-                ctx.rt,
-                ctx.brush,
-                ctx.s.gal_save_lib,
-                &ctx.fonts.btn,
-                b2.rect,
-                th.ink,
-            );
-            push_hit(hits, b2.rect, GalleryAction::SaveSelectedToLib);
-            y += 40.0;
-
-            let b3 = rrect(ix, y, ir, y + 30.0, 9.0);
-            if self.is_hovered(&b3.rect) {
-                fill_rrect(ctx.rt, ctx.brush, b3, th.hover);
+            if favorited {
+                stroke_rrect(ctx.rt, ctx.brush, fav_btn, th.accent, 0.9);
             }
-            stroke_rrect(ctx.rt, ctx.brush, b3, th.divider, 0.9);
             draw_text(
                 ctx.rt,
                 ctx.brush,
-                ctx.s.gal_open_dir,
+                if favorited {
+                    ctx.s.ws_favorited
+                } else {
+                    ctx.s.ws_favorite
+                },
                 &ctx.fonts.caption,
-                b3.rect,
-                th.ink_soft,
+                fav_btn.rect,
+                if favorited { th.accent } else { th.ink_soft },
             );
-            push_hit(hits, b3.rect, GalleryAction::OpenDownloadsDir);
+            if let Some(sel_i) = self.selected_idx {
+                push_hit(hits, fav_btn.rect, GalleryAction::ToggleFavorite(sel_i));
+            }
+
+            let act2 = rrect(ix + half + 6.0, y, ir, y + 26.0, 8.0);
+            let act2_hov = self.is_hovered(&act2.rect);
+            fill_rrect(
+                ctx.rt,
+                ctx.brush,
+                act2,
+                if act2_hov { th.hover } else { th.track },
+            );
+            stroke_rrect(ctx.rt, ctx.brush, act2, th.divider, 0.85);
+            if installed_local {
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    ctx.s.ws_uninstall,
+                    &ctx.fonts.caption,
+                    act2.rect,
+                    th.danger,
+                );
+                push_hit(hits, act2.rect, GalleryAction::UninstallSelected);
+            } else {
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    if is_builtin_shader {
+                        ctx.s.gal_open_dir
+                    } else {
+                        ctx.s.gal_save_lib
+                    },
+                    &ctx.fonts.caption,
+                    act2.rect,
+                    th.ink_soft,
+                );
+                push_hit(
+                    hits,
+                    act2.rect,
+                    if is_builtin_shader {
+                        GalleryAction::OpenDownloadsDir
+                    } else {
+                        GalleryAction::SaveSelectedToLib
+                    },
+                );
+            }
+            y += 34.0;
+
+            let bottom_cap = pp.bottom - 58.0;
+            if !is_builtin_shader && y + 26.0 <= bottom_cap {
+                let b3 = rrect(ix, y, ir, y + 26.0, 8.0);
+                if self.is_hovered(&b3.rect) {
+                    fill_rrect(ctx.rt, ctx.brush, b3, th.hover);
+                }
+                stroke_rrect(ctx.rt, ctx.brush, b3, th.divider, 0.8);
+                draw_text(
+                    ctx.rt,
+                    ctx.brush,
+                    ctx.s.gal_open_dir,
+                    &ctx.fonts.caption,
+                    b3.rect,
+                    th.ink_soft,
+                );
+                push_hit(hits, b3.rect, GalleryAction::OpenDownloadsDir);
+            }
         } else {
             fill_rrect(ctx.rt, ctx.brush, img_rr, th.card_empty);
             stroke_rrect(ctx.rt, ctx.brush, img_rr, th.divider, 0.8);
@@ -2197,7 +2822,7 @@ impl GalleryUi {
             push_hit(hits, b3.rect, GalleryAction::OpenDownloadsDir);
         }
 
-        let box_rr = rrect(ix, pp.bottom - 76.0, ir, pp.bottom - 12.0, 10.0);
+        let box_rr = rrect(ix, pp.bottom - 50.0, ir, pp.bottom - 10.0, 9.0);
         self.draw_status_box(ctx, box_rr);
     }
 
@@ -2848,8 +3473,21 @@ fn build_refresh_geo(d2d: &ID2D1Factory) -> Option<ID2D1PathGeometry> {
     Some(geo)
 }
 
-fn item_key(source: DiscoverSource, id: &str) -> String {
+pub fn item_key(source: DiscoverSource, id: &str) -> String {
     format!("{}:{}", source.as_str(), id)
+}
+
+fn category_label(cat: WorkshopCategory, s: &Strings) -> &'static str {
+    match cat {
+        WorkshopCategory::All => s.ws_cat_all,
+        WorkshopCategory::Anime => s.ws_cat_anime,
+        WorkshopCategory::Cyberpunk => s.ws_cat_cyber,
+        WorkshopCategory::Space => s.ws_cat_space,
+        WorkshopCategory::Nature => s.ws_cat_nature,
+        WorkshopCategory::Lofi => s.ws_cat_lofi,
+        WorkshopCategory::Minimal => s.ws_cat_minimal,
+        WorkshopCategory::Abstract => s.ws_cat_abstract,
+    }
 }
 
 fn key_matches(key: &str, source: DiscoverSource, id: &str) -> bool {
@@ -2861,13 +3499,15 @@ fn key_matches(key: &str, source: DiscoverSource, id: &str) -> bool {
 
 fn source_label(src: DiscoverSource, s: &Strings) -> &'static str {
     match src {
-        DiscoverSource::All => s.gal_all,
+        DiscoverSource::All => s.ws_tab_featured,
         DiscoverSource::Wallhaven => s.disc_wallhaven,
         DiscoverSource::Bing => s.disc_bing,
         DiscoverSource::Nasa => s.disc_nasa,
         DiscoverSource::Apod => s.gal_apod,
         DiscoverSource::Video => s.disc_video,
         DiscoverSource::Wiki => s.disc_wiki,
+        DiscoverSource::Shader => s.ws_tab_shaders,
+        DiscoverSource::Community => "Workshop",
     }
 }
 
@@ -3199,7 +3839,12 @@ fn intersect_rect(a: D2D_RECT_F, b: D2D_RECT_F) -> Option<D2D_RECT_F> {
 }
 
 fn push_hit(hits: &mut Vec<HitRegion>, rect: D2D_RECT_F, action: GalleryAction) {
-    hits.push(HitRegion { rect, action });
+    hits.push(HitRegion {
+        rect,
+        action,
+        shader_slider: None,
+        card_key: None,
+    });
 }
 
 fn fill_rect(
@@ -3339,6 +3984,7 @@ mod tests {
             is_video: false,
             width: 3840,
             height: 2160,
+            meta: crate::discover::WorkshopMeta::default(),
         }
     }
 
@@ -3490,10 +4136,14 @@ mod tests {
         ui.hits.push(HitRegion {
             rect: rect(30.0, 130.0, 200.0, 230.0),
             action: GalleryAction::SelectItem(1),
+            shader_slider: None,
+            card_key: None,
         });
         ui.hits.push(HitRegion {
             rect: rect(170.0, 134.0, 194.0, 158.0),
             action: GalleryAction::ToggleCheckItem(1),
+            shader_slider: None,
+            card_key: None,
         });
 
         let (a_chk, _) = ui.on_mouse_down(180, 145, false);
@@ -3592,11 +4242,48 @@ mod tests {
         ui.hits.push(HitRegion {
             rect: rect(100.0, 200.0, 320.0, 244.0),
             action: GalleryAction::OpenExternalUrl(LIVE_VIDEO_SITES[0].1),
+            shader_slider: None,
+            card_key: None,
         });
         let (act, _) = ui.on_mouse_down(150, 220, false);
         assert_eq!(
             act,
             GalleryAction::OpenExternalUrl("https://moewalls.com/category/anime/")
         );
+    }
+
+    #[test]
+    fn shader_slider_drag_clamps_and_commits() {
+        let mut ui = GalleryUi::new(HWND::default());
+        let sr = rect(100.0, 200.0, 300.0, 210.0);
+        ui.hits.push(HitRegion {
+            rect: sr,
+            action: GalleryAction::None,
+            shader_slider: Some(ShaderSliderKind::Speed),
+            card_key: None,
+        });
+        let (down_act, dirty) = ui.on_mouse_down(200, 205, false);
+        assert!(dirty);
+        match down_act {
+            GalleryAction::SetShaderParams { params, commit } => {
+                assert!(!commit);
+                assert!((params.speed - 1.375).abs() < 0.01);
+            }
+            _ => panic!("expected SetShaderParams on slider down"),
+        }
+        let up_act = ui.on_mouse_up(350, 205);
+        match up_act {
+            Some(GalleryAction::SetShaderParams { params, commit }) => {
+                assert!(commit);
+                assert!((params.speed - 2.5).abs() < 0.01);
+            }
+            _ => panic!("expected commit on slider up"),
+        }
+    }
+
+    #[test]
+    fn anim_timer_is_false_without_animated_thumbs() {
+        let ui = GalleryUi::new(HWND::default());
+        assert!(!ui.needs_anim_timer());
     }
 }

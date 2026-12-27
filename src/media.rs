@@ -121,6 +121,7 @@ pub enum Mode {
     Ambient,
     Image,
     Video,
+    Shader,
 }
 
 /// Shared RGB palette `(base, glow_a, glow_b, edge)` for each built-in Ambient preset.
@@ -815,6 +816,10 @@ pub struct Renderer {
     ambient: AmbientCanvas,
     video: Option<VideoBackend>,
     sr_video: Option<crate::video_sr::SourceReaderVideo>,
+    shader: Option<crate::shader::ShaderBackend>,
+    shader_id: Option<String>,
+    shader_params: crate::shader::ShaderParams,
+    monitor_rect: RECT,
 
     start_time: Instant,
 }
@@ -847,12 +852,38 @@ impl Renderer {
             ambient: AmbientCanvas::new_lazy(hwnd, width, height),
             video: None,
             sr_video: None,
+            shader: None,
+            shader_id: None,
+            shader_params: crate::shader::ShaderParams::default(),
+            monitor_rect: RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            },
             start_time: Instant::now(),
         }
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn shader_id(&self) -> Option<&str> {
+        self.shader_id.as_deref()
+    }
+
+    pub fn set_shader_params(&mut self, params: crate::shader::ShaderParams) {
+        self.shader_params = params.clamped();
+        if self.mode == Mode::Shader {
+            if let Some(sh) = self.shader.as_mut() {
+                let _ = sh.repaint(self.shader_params);
+            }
+        }
+    }
+
+    pub fn set_monitor_rect(&mut self, rect: RECT) {
+        self.monitor_rect = rect;
     }
 
     pub fn replace_hwnd(&mut self, new_hwnd: HWND) {
@@ -887,6 +918,11 @@ impl Renderer {
                 .map(|s| s.video_size())
                 .or_else(|| self.video.as_ref().map(|v| v.video_size))
                 .unwrap_or((0, 0)),
+            Mode::Shader => self
+                .shader
+                .as_ref()
+                .map(|s| s.size())
+                .unwrap_or((self.width, self.height)),
             Mode::Ambient => (self.width, self.height),
         }
     }
@@ -905,7 +941,7 @@ impl Renderer {
     }
 
     pub fn needs_frame_timer(&self) -> bool {
-        !self.paused && matches!(self.mode, Mode::Video | Mode::Ambient)
+        !self.paused && matches!(self.mode, Mode::Video | Mode::Ambient | Mode::Shader)
     }
 
     pub fn video_frame_interval_ms(&self, fps_cap: u32) -> Option<u32> {
@@ -991,6 +1027,12 @@ impl Renderer {
                 self.ambient.resize(width, height);
                 self.repaint();
             }
+            Mode::Shader => {
+                if let Some(sh) = self.shader.as_mut() {
+                    let _ = sh.resize(width, height);
+                    let _ = sh.repaint(self.shader_params);
+                }
+            }
         }
         Ok(())
     }
@@ -1013,7 +1055,7 @@ impl Renderer {
                     self.present_current_video_frame(true);
                 }
             }
-            Mode::Ambient => {}
+            Mode::Ambient | Mode::Shader => {}
         }
     }
 
@@ -1101,6 +1143,8 @@ impl Renderer {
         let need_canvas = self.ambient.d2d.is_none() && self.ambient.gdi.is_none();
         self.sr_video = None;
         self.video = None;
+        self.shader = None;
+        self.shader_id = None;
         self.image_bmp = None;
         self.current_path = None;
         self.playback_path = None;
@@ -1113,11 +1157,59 @@ impl Renderer {
         trim_working_set();
     }
 
+    pub fn load_builtin_shader(&mut self, id: &str) -> Result<()> {
+        let Some(def) = crate::shaders_builtin::find_builtin_shader(id) else {
+            return Err(Error::from(E_FAIL));
+        };
+        let full = crate::shaders_builtin::build_full_hlsl(def.hlsl);
+        self.load_shader_source(&full, Some(def.id.to_string()), None)
+    }
+
+    fn load_shader_file(&mut self, path: &Path) -> Result<()> {
+        let src = crate::shader::load_hlsl_source_from_file(path).map_err(|e| {
+            self.log(&format!("shader load error: {e}"));
+            Error::from(E_FAIL)
+        })?;
+        self.load_shader_source(&src, None, Some(path.to_path_buf()))
+    }
+
+    fn load_shader_source(
+        &mut self,
+        source: &str,
+        builtin_id: Option<String>,
+        file_path: Option<PathBuf>,
+    ) -> Result<()> {
+        // Release previous DXGI swap chains before creating the new shader swap chain.
+        self.sr_video = None;
+        self.video = None;
+        self.shader = None;
+        self.ambient.release();
+        self.image_bmp = None;
+
+        let mut backend =
+            crate::shader::ShaderBackend::new(self.hwnd, self.width, self.height, source).map_err(
+                |e| {
+                    self.log(&format!("ShaderBackend::new error: {e}"));
+                    Error::from(E_FAIL)
+                },
+            )?;
+        let _ = backend.repaint(self.shader_params);
+        self.shader = Some(backend);
+        self.shader_id = builtin_id;
+        self.current_path = file_path;
+        self.playback_path = None;
+        self.mode = Mode::Shader;
+        trim_working_set();
+        Ok(())
+    }
+
     pub fn load_wallpaper(&mut self, path: &Path) -> Result<()> {
         if self.debug_log {
             self.log(&format!("load_wallpaper: {}", path.display()));
         }
-        let res = if is_video_path(path) {
+        let res = if is_shader_path(path) {
+            self.load_shader_file(path)
+        } else if is_video_path(path) {
             self.load_video(path)
         } else {
             self.load_image(path)
@@ -1136,6 +1228,8 @@ impl Renderer {
         let bmp = load_image_dib(self.hwnd, path, self.width, self.height, self.fit_mode)?;
         self.sr_video = None;
         self.video = None;
+        self.shader = None;
+        self.shader_id = None;
         self.ambient.release();
         self.image_bmp = Some(bmp);
         self.current_path = Some(path.to_path_buf());
@@ -1204,10 +1298,12 @@ impl Renderer {
         allow_flip: bool,
         pending_seek: Option<f64>,
     ) -> Result<()> {
-        // DXGI forbids two swap chains on the same HWND, so drop the previous video
+        // DXGI forbids two swap chains on the same HWND, so drop the previous video/shader
         // backends before creating the new swap chain.
         self.sr_video = None;
         self.video = None;
+        self.shader = None;
+        self.shader_id = None;
 
         // Fast path: when muted, use ultra-lean hardware IMFSourceReader + D3D11 VideoProcessorBlt
         // (~50–90 MB lower RAM than IMFMediaEngine, zero audio graph/WASAPI).
@@ -1382,6 +1478,11 @@ impl Renderer {
                 }
             }
             Mode::Ambient => self.render_ambient_hdc(None),
+            Mode::Shader => {
+                if let Some(sh) = self.shader.as_mut() {
+                    let _ = sh.tick(self.monitor_rect, self.shader_params);
+                }
+            }
             Mode::Image => {}
         }
     }
@@ -1410,6 +1511,11 @@ impl Renderer {
                 }
             }
             Mode::Ambient => self.render_ambient_hdc(paint_dc),
+            Mode::Shader => {
+                if let Some(sh) = self.shader.as_mut() {
+                    let _ = sh.repaint(self.shader_params);
+                }
+            }
             Mode::Video => {}
         }
     }
@@ -1584,6 +1690,12 @@ pub(crate) fn write_debug_log(enabled: bool, msg: &str) {
     }
 }
 
+pub fn is_shader_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+}
+
 pub fn is_video_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -1595,7 +1707,7 @@ pub fn is_video_path(path: &Path) -> bool {
 }
 
 pub fn is_supported_media_path(path: &Path) -> bool {
-    if is_video_path(path) {
+    if is_video_path(path) || is_shader_path(path) {
         return true;
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -1607,9 +1719,19 @@ pub fn is_supported_media_path(path: &Path) -> bool {
     )
 }
 
-/// Decodes a center-cropped BGRA thumbnail for images (WIC) or videos (Media Foundation).
+/// Decodes a center-cropped BGRA thumbnail for images (WIC), videos (MF), or shaders (D3D11).
 pub fn load_media_thumb_bgra(path: &Path, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
-    if is_video_path(path) {
+    if is_shader_path(path) {
+        let src = crate::shader::load_hlsl_source_from_file(path).ok()?;
+        let mut frames = crate::shader::render_shader_frames_bgra(
+            &src,
+            dst_w,
+            dst_h,
+            1,
+            crate::shader::ShaderParams::default(),
+        )?;
+        frames.pop()
+    } else if is_video_path(path) {
         extract_video_thumb_bgra(path, dst_w, dst_h)
     } else {
         load_image_bgra_thumb(path, dst_w, dst_h)

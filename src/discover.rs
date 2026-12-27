@@ -15,11 +15,28 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::config::{Config, SecretString};
 use crate::http::{
     detect_media_ext, encode_url_path_spaces, ensure_safe_dir, http_download_to_file,
-    http_get_bytes, percent_encode, write_bytes_atomic, HttpError, API_HOSTS, CDN_HOSTS,
-    MAX_IMAGE_BYTES, MAX_JSON_BYTES, MAX_THUMB_BYTES, MAX_VIDEO_BYTES,
+    http_download_to_file_custom_https, http_get_bytes, http_get_bytes_custom_https,
+    percent_encode, write_bytes_atomic, HttpError, API_HOSTS, CDN_HOSTS, MAX_IMAGE_BYTES,
+    MAX_JSON_BYTES, MAX_THUMB_BYTES, MAX_VIDEO_BYTES,
 };
 use crate::json::{parse_json, JsonValue};
 use crate::media::load_media_thumb_bgra;
+use crate::shader::{
+    compile_hlsl, render_shader_frames_bgra, ShaderParams, MAX_EXTERNAL_HLSL_BYTES,
+};
+use crate::shaders_builtin::{build_full_hlsl, find_builtin_shader, BUILTIN_SHADERS};
+use crate::workshop::{
+    parse_workshop_catalog, sha256_file_hex, WorkshopCategory, WorkshopKind,
+    DEFAULT_WORKSHOP_CATALOG_URL,
+};
+
+const COMMUNITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const SUCROSE_STORE_URL: &str =
+    "https://raw.githubusercontent.com/Taiizor/Store/develop/src/Store.json";
+const SUCROSE_RAW_BASE: &str = "https://raw.githubusercontent.com/Taiizor/Store/develop";
+const SUCROSE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_SUCROSE_MANIFEST_BYTES: u64 = 64 * 1024;
+const SHADER_PREVIEW_FRAMES: usize = 6;
 
 const ITEMS_PER_HUB_PAGE: usize = 6;
 const HUB_PAGES_PER_API_PAGE: u32 = 4;
@@ -71,11 +88,13 @@ pub enum DiscoverSource {
     Apod,
     Video,
     Wiki,
+    Shader,
+    Community,
 }
 
 impl DiscoverSource {
     #[allow(dead_code)]
-    pub const ALL: [DiscoverSource; 7] = [
+    pub const ALL: [DiscoverSource; 9] = [
         DiscoverSource::All,
         DiscoverSource::Wallhaven,
         DiscoverSource::Bing,
@@ -83,6 +102,8 @@ impl DiscoverSource {
         DiscoverSource::Apod,
         DiscoverSource::Video,
         DiscoverSource::Wiki,
+        DiscoverSource::Shader,
+        DiscoverSource::Community,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -94,11 +115,14 @@ impl DiscoverSource {
             DiscoverSource::Apod => "apod",
             DiscoverSource::Video => "video",
             DiscoverSource::Wiki => "wiki",
+            DiscoverSource::Shader => "shader",
+            DiscoverSource::Community => "community",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum WallhavenSort {
     Toplist,
     DateAdded,
@@ -118,6 +142,7 @@ impl WallhavenSort {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum WallhavenCat {
     All,
     General,
@@ -145,6 +170,21 @@ pub enum DiscoverError {
     DecodeFailed,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkshopMeta {
+    pub kind: WorkshopKind,
+    pub category: WorkshopCategory,
+    pub author: String,
+    pub tags: Vec<String>,
+    pub fps: u32,
+    pub size_bytes: u64,
+    pub shader_id: Option<String>,
+    pub preview_strip_url: Option<String>,
+    pub preview_frames: u8,
+    pub sha256: Option<String>,
+    pub custom_feed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoverItem {
     pub id: String,
@@ -156,6 +196,58 @@ pub struct DiscoverItem {
     pub is_video: bool,
     pub width: u32,
     pub height: u32,
+    pub meta: WorkshopMeta,
+}
+
+/// Builds Workshop `DiscoverItem` entries for all 16 built-in interactive HLSL shaders.
+pub fn builtin_shader_items(
+    cat: WorkshopCategory,
+    query: &str,
+    lang_vi: bool,
+) -> Vec<DiscoverItem> {
+    let q = query.trim().to_lowercase();
+    BUILTIN_SHADERS
+        .iter()
+        .filter(|s| cat == WorkshopCategory::All || s.category == cat)
+        .filter(|s| {
+            if q.is_empty() {
+                return true;
+            }
+            s.id.to_lowercase().contains(&q)
+                || s.title_en.to_lowercase().contains(&q)
+                || s.title_vi.to_lowercase().contains(&q)
+                || s.category.as_str().contains(&q)
+                || s.tags.iter().any(|t| t.contains(&q))
+        })
+        .map(|s| DiscoverItem {
+            id: format!("sh-{}", s.id),
+            source: DiscoverSource::Shader,
+            title: if lang_vi {
+                s.title_vi.to_string()
+            } else {
+                s.title_en.to_string()
+            },
+            thumb_url: String::new(),
+            download_url: String::new(),
+            manifest_url: None,
+            is_video: false,
+            width: 0,
+            height: 0,
+            meta: WorkshopMeta {
+                kind: WorkshopKind::Shader,
+                category: s.category,
+                author: s.author.to_string(),
+                tags: s.tags.iter().map(|t| (*t).to_string()).collect(),
+                fps: 60,
+                size_bytes: s.hlsl.len() as u64,
+                shader_id: Some(s.id.to_string()),
+                preview_strip_url: None,
+                preview_frames: SHADER_PREVIEW_FRAMES as u8,
+                sha256: None,
+                custom_feed: false,
+            },
+        })
+        .collect()
 }
 
 pub enum DiscoverCmd {
@@ -167,6 +259,9 @@ pub enum DiscoverCmd {
         per_page: usize,
         sort: WallhavenSort,
         cat: WallhavenCat,
+        category: WorkshopCategory,
+        lang_vi: bool,
+        workshop_feed_url: String,
         wallhaven_key: SecretString,
         pixabay_key: SecretString,
     },
@@ -177,6 +272,10 @@ pub enum DiscoverCmd {
         url: String,
         w: u32,
         h: u32,
+        shader_id: Option<String>,
+        preview_strip_url: Option<String>,
+        preview_frames: u8,
+        custom_feed: bool,
     },
     Download {
         item: DiscoverItem,
@@ -205,6 +304,7 @@ pub enum DiscoverEvent {
         w: u32,
         h: u32,
         pixels: Option<Vec<u8>>,
+        frames: Vec<Vec<u8>>,
     },
     DownloadDone {
         item_id: String,
@@ -309,6 +409,10 @@ struct ThumbJob {
     url: String,
     w: u32,
     h: u32,
+    shader_id: Option<String>,
+    preview_strip_url: Option<String>,
+    preview_frames: u8,
+    custom_feed: bool,
 }
 
 type ThumbQueue = Arc<(Mutex<VecDeque<ThumbJob>>, Condvar)>;
@@ -407,7 +511,7 @@ impl ApiCache {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SearchableEntry {
     haystack: String,
     item: DiscoverItem,
@@ -428,6 +532,8 @@ struct WorkerState {
     api_cache: ApiCache,
     bing_cache: Option<ListCache>,
     apod_cache: Option<ListCache>,
+    community_cache: Option<(String, ListCache)>,
+    sucrose_cache: Option<ListCache>,
     cancel: Arc<AtomicBool>,
     latest_search_gen: Arc<AtomicU64>,
     notifier: EventNotifier,
@@ -459,6 +565,9 @@ impl WorkerState {
                 per_page,
                 sort,
                 cat,
+                category,
+                lang_vi,
+                workshop_feed_url,
                 wallhaven_key,
                 pixabay_key,
             } => {
@@ -471,6 +580,9 @@ impl WorkerState {
                         per_page,
                         sort,
                         cat,
+                        category,
+                        lang_vi,
+                        &workshop_feed_url,
                         wallhaven_key.as_str(),
                         pixabay_key.as_str(),
                     );
@@ -496,6 +608,9 @@ impl WorkerState {
         per_page: usize,
         sort: WallhavenSort,
         cat: WallhavenCat,
+        category: WorkshopCategory,
+        lang_vi: bool,
+        workshop_feed_url: &str,
         wallhaven_key: &str,
         pixabay_key: &str,
     ) {
@@ -503,8 +618,70 @@ impl WorkerState {
         let clean_query = sanitize_query(raw_query);
 
         match source {
+            DiscoverSource::Shader => {
+                let mut items = builtin_shader_items(category, &clean_query, lang_vi);
+                if let Some(comm) = self.fetch_community_entries(workshop_feed_url) {
+                    let q_lower = clean_query.to_lowercase();
+                    for entry in comm {
+                        if entry.item.meta.kind == WorkshopKind::Shader
+                            && (category == WorkshopCategory::All
+                                || entry.item.meta.category == category)
+                            && (q_lower.is_empty() || entry.haystack.contains(&q_lower))
+                        {
+                            items.push(entry.item);
+                        }
+                    }
+                }
+                self.push_event(DiscoverEvent::SearchDone {
+                    gen,
+                    source: DiscoverSource::Shader,
+                    page: 1,
+                    items,
+                    has_more: false,
+                });
+                return;
+            }
+            DiscoverSource::Community => {
+                let entries = self
+                    .fetch_community_entries(workshop_feed_url)
+                    .unwrap_or_default();
+                let q_lower = clean_query.to_lowercase();
+                let items: Vec<DiscoverItem> = entries
+                    .into_iter()
+                    .filter(|e| {
+                        (category == WorkshopCategory::All || e.item.meta.category == category)
+                            && (q_lower.is_empty() || e.haystack.contains(&q_lower))
+                    })
+                    .map(|e| e.item)
+                    .collect();
+                self.push_event(DiscoverEvent::SearchDone {
+                    gen,
+                    source: DiscoverSource::Community,
+                    page: 1,
+                    items,
+                    has_more: false,
+                });
+                return;
+            }
             DiscoverSource::All => {
-                self.handle_all_search(gen, &clean_query, page, per_page, sort, cat, wallhaven_key);
+                let eff_query = if clean_query.is_empty() && category != WorkshopCategory::All {
+                    category.search_keyword().to_string()
+                } else {
+                    clean_query.clone()
+                };
+                self.handle_featured_search(
+                    gen,
+                    &clean_query,
+                    &eff_query,
+                    page,
+                    per_page,
+                    sort,
+                    cat,
+                    category,
+                    lang_vi,
+                    workshop_feed_url,
+                    wallhaven_key,
+                );
                 return;
             }
             DiscoverSource::Bing => {
@@ -515,14 +692,70 @@ impl WorkerState {
                 self.handle_apod_search(gen, &clean_query, page, per_page);
                 return;
             }
-            DiscoverSource::Video if pixabay_key.trim().is_empty() => {
-                self.push_event(DiscoverEvent::SearchDone {
-                    gen,
-                    source: DiscoverSource::Video,
-                    page,
-                    items: Vec::new(),
-                    has_more: false,
-                });
+            DiscoverSource::Video => {
+                let mut all_items: Vec<DiscoverItem> = Vec::new();
+                let mut seen_ids: HashSet<String> = HashSet::new();
+                let q_lower = clean_query.to_lowercase();
+                if let Some(comm) = self.fetch_community_entries(workshop_feed_url) {
+                    for entry in comm {
+                        if entry.item.is_video
+                            && (category == WorkshopCategory::All
+                                || entry.item.meta.category == category)
+                            && (q_lower.is_empty() || entry.haystack.contains(&q_lower))
+                            && seen_ids.insert(entry.item.id.clone())
+                        {
+                            all_items.push(entry.item);
+                        }
+                    }
+                }
+                if let Ok(sucrose) = self.fetch_sucrose_entries() {
+                    for entry in sucrose {
+                        if (category == WorkshopCategory::All
+                            || entry.item.meta.category == category)
+                            && (q_lower.is_empty() || entry.haystack.contains(&q_lower))
+                            && seen_ids.insert(entry.item.id.clone())
+                        {
+                            all_items.push(entry.item);
+                        }
+                    }
+                }
+                if self.is_cancelled() || self.is_stale_search(gen) {
+                    return;
+                }
+                let page_size = per_page.clamp(6, ALL_MAX_PER_PAGE);
+                let total = all_items.len();
+                let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
+                let mut page_items: Vec<DiscoverItem> =
+                    all_items.into_iter().skip(offset).take(page_size).collect();
+                let mut has_more = offset + page_items.len() < total;
+                if !pixabay_key.trim().is_empty() {
+                    if let Ok((px_items, px_more)) = fetch_source_page(
+                        DiscoverSource::Video,
+                        &clean_query,
+                        page,
+                        sort,
+                        cat,
+                        "",
+                        pixabay_key.trim(),
+                        &self.cancel,
+                    ) {
+                        for it in px_items {
+                            if seen_ids.insert(it.id.clone()) {
+                                page_items.push(it);
+                            }
+                        }
+                        has_more |= px_more;
+                    }
+                }
+                if !self.is_cancelled() && !self.is_stale_search(gen) {
+                    self.push_event(DiscoverEvent::SearchDone {
+                        gen,
+                        source: DiscoverSource::Video,
+                        page,
+                        items: page_items,
+                        has_more,
+                    });
+                }
                 return;
             }
             _ => {}
@@ -609,7 +842,243 @@ impl WorkerState {
         });
     }
 
+    fn fetch_community_entries(&mut self, feed_url: &str) -> Option<Vec<SearchableEntry>> {
+        let custom = !feed_url.trim().is_empty();
+        let url = if custom {
+            feed_url.trim()
+        } else {
+            DEFAULT_WORKSHOP_CATALOG_URL
+        };
+        if let Some((cached_url, cache)) = &self.community_cache {
+            if cached_url == url && cache.fetched_at.elapsed() < COMMUNITY_CACHE_TTL {
+                return Some(cache.entries.clone());
+            }
+        }
+        let bytes_res = if custom {
+            http_get_bytes_custom_https(url, MAX_JSON_BYTES, JSON_TIMEOUT, &self.cancel)
+        } else {
+            http_get_bytes(
+                url,
+                API_HOSTS,
+                &[],
+                MAX_JSON_BYTES,
+                JSON_TIMEOUT,
+                &self.cancel,
+            )
+        };
+        let bytes = match bytes_res {
+            Ok(b) => b,
+            Err(_) => {
+                // Cache empty silently for TTL so missing/unhosted community repo never spams retries.
+                self.community_cache = Some((
+                    url.to_string(),
+                    ListCache {
+                        entries: Vec::new(),
+                        fetched_at: Instant::now(),
+                    },
+                ));
+                return Some(Vec::new());
+            }
+        };
+        let parsed = parse_workshop_catalog(&bytes).unwrap_or_default();
+        let entries: Vec<SearchableEntry> = parsed
+            .into_iter()
+            .map(|e| {
+                let is_video = e.kind == WorkshopKind::Video;
+                let haystack = format!(
+                    "{} {} {} {}",
+                    e.title,
+                    e.author,
+                    e.category.as_str(),
+                    e.tags.join(" ")
+                )
+                .to_lowercase();
+                SearchableEntry {
+                    haystack,
+                    item: DiscoverItem {
+                        id: format!("ws-{}", e.id),
+                        source: DiscoverSource::Community,
+                        title: e.title,
+                        thumb_url: e.thumb_url,
+                        download_url: e.download_url,
+                        manifest_url: None,
+                        is_video,
+                        width: e.width,
+                        height: e.height,
+                        meta: WorkshopMeta {
+                            kind: e.kind,
+                            category: e.category,
+                            author: e.author,
+                            tags: e.tags,
+                            fps: e.fps,
+                            size_bytes: e.size_bytes,
+                            shader_id: None,
+                            preview_strip_url: e.preview_strip_url,
+                            preview_frames: e.preview_frames,
+                            sha256: e.sha256,
+                            custom_feed: custom,
+                        },
+                    },
+                }
+            })
+            .collect();
+        self.community_cache = Some((
+            url.to_string(),
+            ListCache {
+                entries: entries.clone(),
+                fetched_at: Instant::now(),
+            },
+        ));
+        Some(entries)
+    }
+
+    fn fetch_sucrose_entries(&mut self) -> Result<Vec<SearchableEntry>, DiscoverError> {
+        if let Some(cache) = &self.sucrose_cache {
+            if cache.fetched_at.elapsed() < SUCROSE_CACHE_TTL {
+                return Ok(cache.entries.clone());
+            }
+        }
+        let bytes = http_get_bytes(
+            SUCROSE_STORE_URL,
+            API_HOSTS,
+            &[],
+            MAX_JSON_BYTES,
+            JSON_TIMEOUT,
+            &self.cancel,
+        )
+        .map_err(map_download_error)?;
+        let entries = parse_sucrose_store_json(&bytes)?;
+        self.sucrose_cache = Some(ListCache {
+            entries: entries.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok(entries)
+    }
+
     #[allow(clippy::too_many_arguments)]
+    fn handle_featured_search(
+        &mut self,
+        gen: u64,
+        raw_query: &str,
+        _eff_query: &str,
+        page: u32,
+        per_page: usize,
+        _sort: WallhavenSort,
+        _cat: WallhavenCat,
+        category: WorkshopCategory,
+        lang_vi: bool,
+        workshop_feed_url: &str,
+        _wallhaven_key: &str,
+    ) {
+        let limit = per_page.clamp(ALL_MIN_PER_PAGE, ALL_MAX_PER_PAGE);
+        let q_lower = raw_query.to_lowercase();
+        let mut lists: Vec<Vec<DiscoverItem>> = Vec::with_capacity(4);
+        let mut any_ok = false;
+
+        if page == 1 {
+            if let Some(comm) = self.fetch_community_entries(workshop_feed_url) {
+                let comm_items: Vec<DiscoverItem> = comm
+                    .into_iter()
+                    .filter(|e| {
+                        (e.item.is_video || e.item.meta.kind == WorkshopKind::Shader)
+                            && (category == WorkshopCategory::All
+                                || e.item.meta.category == category)
+                            && (q_lower.is_empty() || e.haystack.contains(&q_lower))
+                    })
+                    .map(|e| e.item)
+                    .collect();
+                if !comm_items.is_empty() {
+                    any_ok = true;
+                    lists.push(comm_items);
+                }
+            }
+        }
+
+        // Animated-first: pull live MP4s from Sucrose Store (zero static images in Featured).
+        let shaders = if page == 1 {
+            builtin_shader_items(category, raw_query, lang_vi)
+        } else {
+            Vec::new()
+        };
+        let video_budget = limit.saturating_sub(shaders.len().min(limit / 3)).max(12);
+        let offset = if page <= 1 {
+            0
+        } else {
+            let p1_vid = limit.saturating_sub(
+                builtin_shader_items(category, raw_query, lang_vi)
+                    .len()
+                    .min(limit / 3),
+            );
+            p1_vid.saturating_add((page as usize - 2).saturating_mul(limit))
+        };
+
+        let mut has_more = false;
+        if let Ok(sucrose) = self.fetch_sucrose_entries() {
+            let filtered: Vec<DiscoverItem> = sucrose
+                .into_iter()
+                .filter(|e| {
+                    (category == WorkshopCategory::All || e.item.meta.category == category)
+                        && (q_lower.is_empty() || e.haystack.contains(&q_lower))
+                })
+                .map(|e| e.item)
+                .collect();
+            let total = filtered.len();
+            let vid_slice: Vec<DiscoverItem> = filtered
+                .into_iter()
+                .skip(offset)
+                .take(video_budget)
+                .collect();
+            if !vid_slice.is_empty() {
+                any_ok = true;
+            }
+            has_more = offset + vid_slice.len() < total;
+            let (mut evens, mut odds) = (Vec::new(), Vec::new());
+            for (idx, it) in vid_slice.into_iter().enumerate() {
+                if idx % 2 == 0 {
+                    evens.push(it);
+                } else {
+                    odds.push(it);
+                }
+            }
+            if !evens.is_empty() {
+                lists.push(evens);
+            }
+            if !shaders.is_empty() {
+                any_ok = true;
+                lists.push(shaders);
+            }
+            if !odds.is_empty() {
+                lists.push(odds);
+            }
+        } else if !shaders.is_empty() {
+            any_ok = true;
+            lists.push(shaders);
+        }
+
+        if self.is_cancelled() || self.is_stale_search(gen) {
+            return;
+        }
+        if !any_ok && page == 1 {
+            self.push_event(DiscoverEvent::SearchDone {
+                gen,
+                source: DiscoverSource::All,
+                page,
+                items: Vec::new(),
+                has_more: false,
+            });
+            return;
+        }
+        let items = interleave_round_robin(lists, limit);
+        self.push_event(DiscoverEvent::SearchDone {
+            gen,
+            source: DiscoverSource::All,
+            page,
+            items,
+            has_more,
+        });
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn handle_all_search(
         &mut self,
         gen: u64,
@@ -910,7 +1379,18 @@ impl WorkerState {
     }
 
     fn handle_download(&self, item: DiscoverItem, apply: bool) {
-        let Some(dir) = Config::downloads_dir().filter(|d| ensure_safe_dir(d).is_ok()) else {
+        if item.meta.kind == WorkshopKind::Shader && item.meta.shader_id.is_some() {
+            // Built-in shaders require no download.
+            return;
+        }
+
+        let is_shader_file = item.meta.kind == WorkshopKind::Shader;
+        let target_dir = if is_shader_file {
+            Config::shaders_dir()
+        } else {
+            Config::downloads_dir()
+        };
+        let Some(dir) = target_dir.filter(|d| ensure_safe_dir(d).is_ok()) else {
             self.push_event(DiscoverEvent::DownloadError {
                 item_id: item.id,
                 err: DiscoverError::DownloadFailed,
@@ -927,6 +1407,70 @@ impl WorkerState {
         };
         let stem = download_stem(item.source, key);
 
+        if is_shader_file {
+            let hlsl_path = dir.join(format!("{stem}.hlsl"));
+            if non_empty_file(&hlsl_path) {
+                self.push_event(DiscoverEvent::DownloadDone {
+                    item_id: item.id,
+                    path: hlsl_path,
+                    apply,
+                });
+                return;
+            }
+            let bytes_res = if item.meta.custom_feed {
+                http_get_bytes_custom_https(
+                    &item.download_url,
+                    MAX_EXTERNAL_HLSL_BYTES as u64,
+                    IMAGE_DOWNLOAD_TIMEOUT,
+                    &self.cancel,
+                )
+            } else {
+                http_get_bytes(
+                    &item.download_url,
+                    CDN_HOSTS,
+                    &[],
+                    MAX_EXTERNAL_HLSL_BYTES as u64,
+                    IMAGE_DOWNLOAD_TIMEOUT,
+                    &self.cancel,
+                )
+            };
+            let res = match bytes_res {
+                Ok(bytes) => match std::str::from_utf8(&bytes) {
+                    Ok(src) if compile_hlsl(src, "PSMain", "ps_4_0").is_ok() => {
+                        if write_bytes_atomic(&hlsl_path, &bytes).is_ok() {
+                            Ok(hlsl_path)
+                        } else {
+                            Err(DiscoverError::DownloadFailed)
+                        }
+                    }
+                    _ => Err(DiscoverError::BadData),
+                },
+                Err(e) => Err(map_download_error(e)),
+            };
+            match res {
+                Ok(path) => {
+                    if !verify_optional_sha256(&path, item.meta.sha256.as_deref()) {
+                        let _ = fs::remove_file(&path);
+                        self.push_event(DiscoverEvent::DownloadError {
+                            item_id: item.id,
+                            err: DiscoverError::BadData,
+                        });
+                    } else {
+                        self.push_event(DiscoverEvent::DownloadDone {
+                            item_id: item.id,
+                            path,
+                            apply,
+                        });
+                    }
+                }
+                Err(err) => self.push_event(DiscoverEvent::DownloadError {
+                    item_id: item.id,
+                    err,
+                }),
+            }
+            return;
+        }
+
         if let Some(path) = find_existing_download(&dir, &stem, item.is_video) {
             self.push_event(DiscoverEvent::DownloadDone {
                 item_id: item.id,
@@ -936,37 +1480,79 @@ impl WorkerState {
             return;
         }
 
-        let res = if item.manifest_url.is_some() || item.download_url.is_empty() {
-            Err(DiscoverError::DownloadFailed)
+        let resolved_url = if item.download_url.is_empty() {
+            match item.manifest_url.as_deref() {
+                Some(murl) => match http_get_bytes(
+                    murl,
+                    API_HOSTS,
+                    &[],
+                    MAX_SUCROSE_MANIFEST_BYTES,
+                    JSON_TIMEOUT,
+                    &self.cancel,
+                ) {
+                    Ok(bytes) => resolve_sucrose_download_url(murl, &bytes),
+                    Err(e) => Err(map_download_error(e)),
+                },
+                None => Err(DiscoverError::DownloadFailed),
+            }
         } else {
-            let (max_bytes, timeout) = if item.is_video {
-                (MAX_VIDEO_BYTES, VIDEO_DOWNLOAD_TIMEOUT)
-            } else {
-                (MAX_IMAGE_BYTES, IMAGE_DOWNLOAD_TIMEOUT)
-            };
-            http_download_to_file(
-                &item.download_url,
-                CDN_HOSTS,
-                &[],
-                &dir,
-                &stem,
-                item.is_video,
-                max_bytes,
-                timeout,
-                &self.cancel,
-            )
-            .map_err(map_download_error)
+            Ok(item.download_url.clone())
+        };
+
+        let res = match resolved_url {
+            Ok(url) => {
+                let (max_bytes, timeout) = if item.is_video {
+                    (MAX_VIDEO_BYTES, VIDEO_DOWNLOAD_TIMEOUT)
+                } else {
+                    (MAX_IMAGE_BYTES, IMAGE_DOWNLOAD_TIMEOUT)
+                };
+                let dl = if item.meta.custom_feed {
+                    http_download_to_file_custom_https(
+                        &url,
+                        &dir,
+                        &stem,
+                        item.is_video,
+                        max_bytes,
+                        timeout,
+                        &self.cancel,
+                    )
+                } else {
+                    http_download_to_file(
+                        &url,
+                        CDN_HOSTS,
+                        &[],
+                        &dir,
+                        &stem,
+                        item.is_video,
+                        max_bytes,
+                        timeout,
+                        &self.cancel,
+                    )
+                };
+                dl.map_err(map_download_error)
+            }
+            Err(e) => Err(e),
         };
 
         if self.is_cancelled() {
             return;
         }
         match res {
-            Ok(path) => self.push_event(DiscoverEvent::DownloadDone {
-                item_id: item.id,
-                path,
-                apply,
-            }),
+            Ok(path) => {
+                if !verify_optional_sha256(&path, item.meta.sha256.as_deref()) {
+                    let _ = fs::remove_file(&path);
+                    self.push_event(DiscoverEvent::DownloadError {
+                        item_id: item.id,
+                        err: DiscoverError::BadData,
+                    });
+                } else {
+                    self.push_event(DiscoverEvent::DownloadDone {
+                        item_id: item.id,
+                        path,
+                        apply,
+                    });
+                }
+            }
             Err(err) => self.push_event(DiscoverEvent::DownloadError {
                 item_id: item.id,
                 err,
@@ -1024,6 +1610,8 @@ impl DiscoverWorker {
                     api_cache: ApiCache::new(),
                     bing_cache: None,
                     apod_cache: None,
+                    community_cache: None,
+                    sucrose_cache: None,
                     cancel: cancel_bg,
                     latest_search_gen: gen_bg,
                     notifier: notifier_bg,
@@ -1080,16 +1668,75 @@ impl DiscoverWorker {
                             continue;
                         }
 
-                        let pixels = if job.url.is_empty() || job.w == 0 || job.h == 0 {
-                            None
+                        let frames = if job.w == 0 || job.h == 0 {
+                            Vec::new()
+                        } else if let Some(ref sh_id) = job.shader_id {
+                            find_builtin_shader(sh_id)
+                                .and_then(|s| {
+                                    let full = build_full_hlsl(s.hlsl);
+                                    let n = (job.preview_frames as usize).clamp(1, 8);
+                                    render_shader_frames_bgra(
+                                        &full,
+                                        job.w,
+                                        job.h,
+                                        n,
+                                        ShaderParams::default(),
+                                    )
+                                })
+                                .unwrap_or_default()
+                        } else if let (Some(ref strip_url), n) =
+                            (&job.preview_strip_url, job.preview_frames)
+                        {
+                            if n > 1 {
+                                fetch_and_split_strip(
+                                    strip_url,
+                                    n as usize,
+                                    job.w,
+                                    job.h,
+                                    job.custom_feed,
+                                    &cancel_bg,
+                                )
+                                .or_else(|| {
+                                    fetch_and_decode_thumb_policy(
+                                        &job.url,
+                                        job.w,
+                                        job.h,
+                                        job.custom_feed,
+                                        &cancel_bg,
+                                    )
+                                    .map(|p| vec![p])
+                                })
+                                .unwrap_or_default()
+                            } else {
+                                fetch_and_decode_thumb_policy(
+                                    &job.url,
+                                    job.w,
+                                    job.h,
+                                    job.custom_feed,
+                                    &cancel_bg,
+                                )
+                                .into_iter()
+                                .collect()
+                            }
+                        } else if job.url.is_empty() {
+                            Vec::new()
                         } else {
-                            fetch_and_decode_thumb(&job.url, job.w, job.h, &cancel_bg)
+                            fetch_and_decode_thumb_policy(
+                                &job.url,
+                                job.w,
+                                job.h,
+                                job.custom_feed,
+                                &cancel_bg,
+                            )
+                            .into_iter()
+                            .collect()
                         };
 
                         if cancel_bg.load(Ordering::Acquire) || is_stale_search(&gen_bg, job.gen) {
                             continue;
                         }
 
+                        let pixels = frames.first().cloned();
                         notifier_bg.push(DiscoverEvent::ThumbReady {
                             gen: job.gen,
                             item_id: job.item_id,
@@ -1097,6 +1744,7 @@ impl DiscoverWorker {
                             w: job.w,
                             h: job.h,
                             pixels,
+                            frames,
                         });
                     }
                 }) {
@@ -1122,6 +1770,13 @@ impl DiscoverWorker {
         }
     }
 
+    pub fn set_search_gen(&self, gen: u64) {
+        self.latest_search_gen.store(gen, Ordering::Release);
+        let (lock, _) = &*self.thumb_queue;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|j| j.gen == gen);
+    }
+
     pub fn send(&self, cmd: DiscoverCmd) {
         match cmd {
             DiscoverCmd::FetchThumb {
@@ -1131,6 +1786,10 @@ impl DiscoverWorker {
                 url,
                 w,
                 h,
+                shader_id,
+                preview_strip_url,
+                preview_frames,
+                custom_feed,
             } => {
                 if !self.has_thumb_workers || is_stale_search(&self.latest_search_gen, gen) {
                     return;
@@ -1144,6 +1803,10 @@ impl DiscoverWorker {
                     url,
                     w,
                     h,
+                    shader_id,
+                    preview_strip_url,
+                    preview_frames,
+                    custom_feed,
                 });
                 cvar.notify_one();
             }
@@ -1313,6 +1976,29 @@ fn find_existing_download(dir: &Path, stem: &str, is_video: bool) -> Option<Path
         .find(|p| non_empty_file(p))
 }
 
+/// Returns the local downloaded path for a remote Workshop/Discover item if already installed.
+pub fn find_installed_path(item: &DiscoverItem) -> Option<PathBuf> {
+    if item.meta.shader_id.is_some() {
+        return None;
+    }
+    let key = if !item.id.is_empty() {
+        item.id.as_str()
+    } else if let Some(m) = item.manifest_url.as_deref() {
+        m
+    } else {
+        item.download_url.as_str()
+    };
+    let stem = download_stem(item.source, key);
+    if item.meta.kind == WorkshopKind::Shader {
+        let dir = Config::shaders_dir()?;
+        let p = dir.join(format!("{stem}.hlsl"));
+        non_empty_file(&p).then_some(p)
+    } else {
+        let dir = Config::downloads_dir()?;
+        find_existing_download(&dir, &stem, item.is_video)
+    }
+}
+
 fn prune_stale_part_files(dir: &Path, max_age: Duration) {
     if ensure_safe_dir(dir).is_err() {
         return;
@@ -1378,7 +2064,64 @@ fn evict_thumb_cache(dir: &Path, incoming_bytes: u64) {
     }
 }
 
-fn fetch_and_decode_thumb(url: &str, w: u32, h: u32, cancel: &AtomicBool) -> Option<Vec<u8>> {
+fn verify_optional_sha256(path: &Path, expected: Option<&str>) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    sha256_file_hex(path)
+        .map(|actual| actual.eq_ignore_ascii_case(exp))
+        .unwrap_or(false)
+}
+
+fn fetch_and_split_strip(
+    url: &str,
+    frame_count: usize,
+    frame_w: u32,
+    frame_h: u32,
+    custom_feed: bool,
+    cancel: &AtomicBool,
+) -> Option<Vec<Vec<u8>>> {
+    let n = frame_count.clamp(2, 12);
+    let total_w = frame_w.saturating_mul(n as u32);
+    let dir = Config::discover_thumb_cache_dir()?;
+    ensure_safe_dir(&dir).ok()?;
+    let cache_path = dir.join(format!("{:016x}.img", fnv64(url)));
+    if !non_empty_file(&cache_path) {
+        let bytes = if custom_feed {
+            http_get_bytes_custom_https(url, MAX_THUMB_BYTES, THUMB_TIMEOUT, cancel).ok()?
+        } else {
+            http_get_bytes(url, CDN_HOSTS, &[], MAX_THUMB_BYTES, THUMB_TIMEOUT, cancel).ok()?
+        };
+        if cancel.load(Ordering::Acquire) || detect_media_ext(&bytes, false).is_none() {
+            return None;
+        }
+        evict_thumb_cache(&dir, bytes.len() as u64);
+        write_bytes_atomic(&cache_path, &bytes).ok()?;
+    }
+    let strip = load_media_thumb_bgra(&cache_path, total_w, frame_h)?;
+    let strip_stride = (total_w as usize) * 4;
+    let frame_row = (frame_w as usize) * 4;
+    let mut frames = Vec::with_capacity(n);
+    for fi in 0..n {
+        let mut fbuf = vec![0u8; frame_row * frame_h as usize];
+        let x_off = fi * frame_row;
+        for y in 0..frame_h as usize {
+            let src = &strip[y * strip_stride + x_off..y * strip_stride + x_off + frame_row];
+            let dst = &mut fbuf[y * frame_row..(y + 1) * frame_row];
+            dst.copy_from_slice(src);
+        }
+        frames.push(fbuf);
+    }
+    Some(frames)
+}
+
+fn fetch_and_decode_thumb_policy(
+    url: &str,
+    w: u32,
+    h: u32,
+    custom_feed: bool,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
     let dir = Config::discover_thumb_cache_dir()?;
     ensure_safe_dir(&dir).ok()?;
     let cache_path = dir.join(format!("{:016x}.img", fnv64(url)));
@@ -1393,7 +2136,11 @@ fn fetch_and_decode_thumb(url: &str, w: u32, h: u32, cancel: &AtomicBool) -> Opt
         return None;
     }
 
-    let bytes = http_get_bytes(url, CDN_HOSTS, &[], MAX_THUMB_BYTES, THUMB_TIMEOUT, cancel).ok()?;
+    let bytes = if custom_feed {
+        http_get_bytes_custom_https(url, MAX_THUMB_BYTES, THUMB_TIMEOUT, cancel).ok()?
+    } else {
+        http_get_bytes(url, CDN_HOSTS, &[], MAX_THUMB_BYTES, THUMB_TIMEOUT, cancel).ok()?
+    };
     if cancel.load(Ordering::Acquire) || detect_media_ext(&bytes, false).is_none() {
         return None;
     }
@@ -1550,6 +2297,251 @@ fn apply_daily_result(
     }
 }
 
+fn encode_uri_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn encode_uri_rel_path(rel: &str) -> Option<String> {
+    let trimmed = rel.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains(':') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(encode_uri_path_segment(seg));
+    }
+    Some(parts.join("/"))
+}
+
+fn trim_sucrose_suffix(name: &str) -> &str {
+    if let Some((prefix, suffix)) = name.rsplit_once('-') {
+        if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    name
+}
+
+fn map_sucrose_category(cat: &str) -> WorkshopCategory {
+    match cat {
+        "Anime" | "Animation" | "Cartoon and Comics" | "Cute" | "Kids and Cartoon" => {
+            WorkshopCategory::Anime
+        }
+        "Game" | "Science Fiction" | "Technology" | "Retro" | "Vehicles" | "Superheroes"
+        | "War" | "Horror" => WorkshopCategory::Cyberpunk,
+        "Galaxy" | "Space" | "Sky" | "Time" => WorkshopCategory::Space,
+        "Nature"
+        | "Landscape"
+        | "Animals"
+        | "Enchanted Forests"
+        | "Seasons"
+        | "Underwater and Marine" => WorkshopCategory::Nature,
+        "Cities and Places"
+        | "Architecture and Buildings"
+        | "Lifestyle"
+        | "Music"
+        | "Tavern"
+        | "Temple"
+        | "Holidays"
+        | "Love" => WorkshopCategory::Lofi,
+        "Minimalist" | "Black and White" | "System" | "Software" => WorkshopCategory::Minimal,
+        "Abstract" | "Artworks" | "Colorful" | "Dynamic" | "Fantasy" | "Geometric Patterns"
+        | "Pixel Art" => WorkshopCategory::Abstract,
+        _ => WorkshopCategory::All,
+    }
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 180
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b':' | b'?' | b'#' | b'\0'..=0x1F | 0x7F))
+}
+
+fn parse_sucrose_store_json(bytes: &[u8]) -> Result<Vec<SearchableEntry>, DiscoverError> {
+    let root = parse_json(bytes).map_err(|_| DiscoverError::BadData)?;
+    let categories = root
+        .get("Categories")
+        .and_then(|v| v.as_object())
+        .ok_or(DiscoverError::BadData)?;
+
+    const PRIORITY: &[&str] = &[
+        "Anime",
+        "Game",
+        "Galaxy",
+        "Space",
+        "Abstract",
+        "Fantasy",
+        "Landscape",
+        "Nature",
+        "Pixel Art",
+        "Retro",
+        "Science Fiction",
+        "Cities and Places",
+        "Animals",
+        "Underwater and Marine",
+    ];
+
+    let mut prio_buckets: Vec<Vec<SearchableEntry>> =
+        (0..PRIORITY.len()).map(|_| Vec::new()).collect();
+    let mut other_buckets: Vec<Vec<SearchableEntry>> = Vec::new();
+
+    for (cat_name, cat_obj) in categories {
+        if cat_name.eq_ignore_ascii_case("Ambience") {
+            continue;
+        }
+        let Some(wps) = cat_obj.get("Wallpapers").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let mapped_cat = map_sucrose_category(cat_name);
+        let mut bucket = Vec::new();
+        for (wp_name, wp_obj) in wps {
+            if wp_obj
+                .get("Adult")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(src_rel) = wp_obj.get("Source").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(enc_src) = encode_uri_rel_path(src_rel) else {
+                continue;
+            };
+            let Some(cover_file) = wp_obj.get("Cover").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !is_safe_single_filename(cover_file) || !is_safe_single_filename(wp_name) {
+                continue;
+            }
+            let folder_url = format!(
+                "{SUCROSE_RAW_BASE}/{enc_src}/{}",
+                encode_uri_path_segment(wp_name)
+            );
+            let thumb_url = format!("{folder_url}/{}", encode_uri_path_segment(cover_file));
+            let manifest_url = format!("{folder_url}/SucroseInfo.json");
+            let title = sanitize_title(trim_sucrose_suffix(wp_name));
+            if title.is_empty() {
+                continue;
+            }
+            let id = format!("sc-{:016x}", fnv64(&format!("{cat_name}/{wp_name}")));
+            let author = sanitize_title(cat_name);
+            let haystack = format!(
+                "{} {} {} video live animated",
+                title.to_lowercase(),
+                cat_name.to_lowercase(),
+                mapped_cat.as_str()
+            );
+            bucket.push(SearchableEntry {
+                item: DiscoverItem {
+                    id,
+                    source: DiscoverSource::Video,
+                    title,
+                    thumb_url,
+                    download_url: String::new(),
+                    manifest_url: Some(manifest_url),
+                    is_video: true,
+                    width: 1920,
+                    height: 1080,
+                    meta: WorkshopMeta {
+                        kind: WorkshopKind::Video,
+                        category: mapped_cat,
+                        author,
+                        tags: vec![cat_name.to_lowercase(), "live".into(), "video".into()],
+                        fps: 60,
+                        size_bytes: 0,
+                        shader_id: None,
+                        preview_strip_url: None,
+                        preview_frames: 0,
+                        sha256: None,
+                        custom_feed: false,
+                    },
+                },
+                haystack,
+            });
+        }
+        if bucket.is_empty() {
+            continue;
+        }
+        if let Some(pidx) = PRIORITY
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(cat_name))
+        {
+            prio_buckets[pidx].extend(bucket);
+        } else {
+            other_buckets.push(bucket);
+        }
+    }
+
+    let mut all_buckets: Vec<Vec<SearchableEntry>> = prio_buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .chain(other_buckets)
+        .collect();
+
+    // Round-robin interleave across categories so page 1 immediately spans Anime, Game, Space, etc.
+    let mut out = Vec::new();
+    let max_len = all_buckets.iter().map(|b| b.len()).max().unwrap_or(0);
+    for idx in 0..max_len {
+        for b in &mut all_buckets {
+            if idx < b.len() {
+                out.push(b[idx].clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_sucrose_download_url(manifest_url: &str, bytes: &[u8]) -> Result<String, DiscoverError> {
+    let root = parse_json(bytes).map_err(|_| DiscoverError::BadData)?;
+    let wp_type = root
+        .get("Type")
+        .and_then(|v| v.as_u64())
+        .ok_or(DiscoverError::BadData)?;
+    if wp_type != 3 {
+        return Err(DiscoverError::BadData);
+    }
+    let src_file = root
+        .get("Source")
+        .and_then(|v| v.as_str())
+        .ok_or(DiscoverError::BadData)?
+        .trim();
+    if !is_safe_single_filename(src_file) {
+        return Err(DiscoverError::BadData);
+    }
+    let lower = src_file.to_ascii_lowercase();
+    if !(lower.ends_with(".mp4") || lower.ends_with(".webm") || lower.ends_with(".mov")) {
+        return Err(DiscoverError::BadData);
+    }
+    let (folder, _) = manifest_url
+        .rsplit_once('/')
+        .ok_or(DiscoverError::BadData)?;
+    if !folder.starts_with(SUCROSE_RAW_BASE) {
+        return Err(DiscoverError::BadData);
+    }
+    Ok(format!("{folder}/{}", encode_uri_path_segment(src_file)))
+}
+
 fn filter_searchable_entries(entries: &[SearchableEntry], clean_query: &str) -> Vec<DiscoverItem> {
     let needle = clean_query.to_lowercase();
     entries
@@ -1701,6 +2693,12 @@ fn parse_apod(json: &JsonValue) -> Result<Vec<SearchableEntry>, DiscoverError> {
                 is_video: false,
                 width: 0,
                 height: 0,
+                meta: WorkshopMeta {
+                    kind: WorkshopKind::Image,
+                    category: WorkshopCategory::Space,
+                    author: "NASA APOD".to_string(),
+                    ..Default::default()
+                },
             },
         });
     }
@@ -1787,6 +2785,7 @@ fn fetch_source_page(
             };
             parse_wiki(&fetch_json(&url, &[], false, cancel)?, is_search)
         }
+        DiscoverSource::Shader | DiscoverSource::Community => Ok((Vec::new(), false)),
     }
 }
 
@@ -1867,6 +2866,12 @@ fn parse_bing_images(
                     is_video: false,
                     width: 0,
                     height: 0,
+                    meta: WorkshopMeta {
+                        kind: WorkshopKind::Image,
+                        category: WorkshopCategory::Nature,
+                        author: "Bing Daily".to_string(),
+                        ..Default::default()
+                    },
                 },
             },
         ));
@@ -1975,6 +2980,12 @@ fn parse_nasa_images(
             is_video: false,
             width,
             height,
+            meta: WorkshopMeta {
+                kind: WorkshopKind::Image,
+                category: WorkshopCategory::Space,
+                author: "NASA".to_string(),
+                ..Default::default()
+            },
         });
     }
 
@@ -2024,6 +3035,22 @@ fn parse_wallhaven(json: &JsonValue) -> Result<(Vec<DiscoverItem>, bool), Discov
             sanitize_title(&format!("{id} · {}", res.replace('x', "×")))
         };
 
+        let wh_cat = entry
+            .get("category")
+            .and_then(JsonValue::as_str)
+            .map(|c| {
+                if c.eq_ignore_ascii_case("anime") {
+                    WorkshopCategory::Anime
+                } else {
+                    WorkshopCategory::All
+                }
+            })
+            .unwrap_or(WorkshopCategory::All);
+        let size_bytes = entry
+            .get("file_size")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+
         out.push(DiscoverItem {
             id: format!("wh-{id}"),
             source: DiscoverSource::Wallhaven,
@@ -2034,6 +3061,13 @@ fn parse_wallhaven(json: &JsonValue) -> Result<(Vec<DiscoverItem>, bool), Discov
             is_video: false,
             width,
             height,
+            meta: WorkshopMeta {
+                kind: WorkshopKind::Image,
+                category: wh_cat,
+                author: "Wallhaven".to_string(),
+                size_bytes,
+                ..Default::default()
+            },
         });
     }
 
@@ -2124,6 +3158,11 @@ fn parse_pixabay_videos(
             is_video: true,
             width,
             height,
+            meta: WorkshopMeta {
+                kind: WorkshopKind::Video,
+                author: "Pixabay".to_string(),
+                ..Default::default()
+            },
         });
     }
 
@@ -2251,6 +3290,11 @@ fn parse_wiki(
             is_video: false,
             width,
             height,
+            meta: WorkshopMeta {
+                kind: WorkshopKind::Image,
+                author: "Wikimedia".to_string(),
+                ..Default::default()
+            },
         });
     }
 
@@ -2326,6 +3370,7 @@ mod tests {
                     is_video: false,
                     width: 1920,
                     height: 1080,
+                    meta: WorkshopMeta::default(),
                 })
                 .collect()
         };
@@ -2596,12 +3641,24 @@ mod tests {
                 DiscoverSource::Apod,
                 DiscoverSource::Video,
                 DiscoverSource::Wiki,
+                DiscoverSource::Shader,
+                DiscoverSource::Community,
             ]
         );
         let strs: Vec<&str> = DiscoverSource::ALL.iter().map(|s| s.as_str()).collect();
         assert_eq!(
             strs,
-            ["all", "wallhaven", "bing", "nasa", "apod", "video", "wiki"]
+            [
+                "all",
+                "wallhaven",
+                "bing",
+                "nasa",
+                "apod",
+                "video",
+                "wiki",
+                "shader",
+                "community"
+            ]
         );
 
         assert_eq!(WallhavenSort::Toplist.as_param(), "toplist");
@@ -2637,6 +3694,9 @@ mod tests {
             per_page: 24,
             sort: WallhavenSort::Toplist,
             cat: WallhavenCat::All,
+            category: WorkshopCategory::All,
+            lang_vi: false,
+            workshop_feed_url: String::new(),
             wallhaven_key: SecretString::new(""),
             pixabay_key: SecretString::new(""),
         };
@@ -2745,6 +3805,7 @@ mod tests {
             is_video: false,
             width: 1920,
             height: 1080,
+            meta: WorkshopMeta::default(),
         };
 
         let lists = vec![
@@ -2774,5 +3835,73 @@ mod tests {
         let (p2, m2) = slice_list_page(&mixed, u32::MAX, 6);
         assert!(p2.is_empty());
         assert!(!m2);
+    }
+
+    #[test]
+    fn sucrose_store_parser_filters_adult_ambience_encodes_urls_and_interleaves() {
+        let json = br#"{
+          "Categories": {
+            "Ambience": {
+              "Wallpapers": {
+                "YT Only-1": { "Source": "src/Ambience", "Cover": "thumbnail.jpg", "Adult": false }
+              }
+            },
+            "Game": {
+              "Wallpapers": {
+                "2B Ancient Ruins-1": { "Source": "src/Game", "Cover": "thumbnail.jpg", "Adult": false },
+                "Bad Traversal-1": { "Source": "src/../evil", "Cover": "thumbnail.jpg", "Adult": false }
+              }
+            },
+            "Anime": {
+              "Wallpapers": {
+                "Sukuna Flames-2": { "Source": "src/Anime", "Cover": "thumbnail.jpg", "Adult": false },
+                "NSFW Item-1": { "Source": "src/Anime", "Cover": "thumbnail.jpg", "Adult": true }
+              }
+            }
+          }
+        }"#;
+        let entries = parse_sucrose_store_json(json).expect("valid store json");
+        assert_eq!(entries.len(), 2);
+        // Priority order interleaves Anime before Game.
+        assert_eq!(entries[0].item.title, "Sukuna Flames");
+        assert_eq!(entries[0].item.meta.category, WorkshopCategory::Anime);
+        assert!(entries[0].item.is_video);
+        assert!(entries[0]
+            .item
+            .thumb_url
+            .ends_with("/src/Anime/Sukuna%20Flames-2/thumbnail.jpg"));
+        assert!(entries[0]
+            .item
+            .manifest_url
+            .as_deref()
+            .unwrap()
+            .ends_with("/src/Anime/Sukuna%20Flames-2/SucroseInfo.json"));
+        assert_eq!(entries[1].item.title, "2B Ancient Ruins");
+        assert_eq!(entries[1].item.meta.category, WorkshopCategory::Cyberpunk);
+    }
+
+    #[test]
+    fn resolve_sucrose_download_url_validates_type_and_rejects_traversal() {
+        let murl = "https://raw.githubusercontent.com/Taiizor/Store/develop/src/Anime/Test%20Clip-1/SucroseInfo.json";
+        let ok_json = br#"{"Type":3,"Source":"clip file.mp4"}"#;
+        let resolved = resolve_sucrose_download_url(murl, ok_json).expect("valid mp4");
+        assert_eq!(
+            resolved,
+            "https://raw.githubusercontent.com/Taiizor/Store/develop/src/Anime/Test%20Clip-1/clip%20file.mp4"
+        );
+        assert!(resolve_sucrose_download_url(
+            murl,
+            br#"{"Type":4,"Source":"https://youtube.com/watch?v=abc"}"#
+        )
+        .is_err());
+        assert!(
+            resolve_sucrose_download_url(murl, br#"{"Type":3,"Source":"../evil.mp4"}"#).is_err()
+        );
+        assert!(
+            resolve_sucrose_download_url(murl, br#"{"Type":3,"Source":"script.exe"}"#).is_err()
+        );
+        assert!(
+            resolve_sucrose_download_url("https://evil.example/SucroseInfo.json", ok_json).is_err()
+        );
     }
 }

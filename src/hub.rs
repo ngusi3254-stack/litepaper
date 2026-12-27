@@ -52,6 +52,8 @@ const HERO_W: u32 = 1080;
 const HERO_H: u32 = 654;
 const AMB_HERO_W: u32 = 192;
 const AMB_HERO_H: u32 = 116;
+const SHADER_HERO_W: u32 = 640;
+const SHADER_HERO_H: u32 = 388;
 const BLUR_W: u32 = 128;
 const BLUR_H: u32 = 78;
 
@@ -156,12 +158,14 @@ pub struct HubSnapshot<'a> {
     pub discover_error: Option<DiscoverError>,
     pub discover_items: &'a [DiscoverItem],
     pub discover_downloading_id: Option<&'a str>,
+    pub shader_id: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HeroKey {
     Ambient(AmbientPreset),
     Media(PathBuf),
+    Shader(String),
 }
 
 #[derive(Clone, Debug)]
@@ -1287,6 +1291,13 @@ impl HubUi {
     fn ensure_hero(&mut self, snap: &HubSnapshot<'_>, win_w: f32, win_h: f32) {
         let wanted = match snap.mode {
             Mode::Ambient => HeroKey::Ambient(snap.preset),
+            Mode::Shader => match snap.shader_id {
+                Some(id) => HeroKey::Shader(id.to_string()),
+                None => match snap.current_path {
+                    Some(p) => HeroKey::Media(p.to_path_buf()),
+                    None => HeroKey::Ambient(snap.preset),
+                },
+            },
             Mode::Image | Mode::Video => match snap.current_path {
                 Some(p) => HeroKey::Media(p.to_path_buf()),
                 None => HeroKey::Ambient(snap.preset),
@@ -1305,6 +1316,38 @@ impl HubUi {
                 let small = downsample_bgra(&raw, AMB_HERO_W, AMB_HERO_H, BLUR_W, BLUR_H);
                 let blurred = box_blur_bgra(&small, BLUR_W, BLUR_H, 6);
                 let hero_bmp = Self::create_bgra_bitmap(&rt, &raw, AMB_HERO_W, AMB_HERO_H);
+                let blur_bmp = Self::create_bgra_bitmap(&rt, &blurred, BLUR_W, BLUR_H);
+                self.blur_brush = blur_bmp
+                    .as_ref()
+                    .and_then(|b| Self::create_bitmap_brush(&rt, b));
+                self.hero_key = Some(wanted);
+                self.hero_failed = false;
+                self.hero_bmp = hero_bmp;
+                self.blur_bmp = blur_bmp;
+                self.update_blur_transform(win_w, win_h);
+            }
+            HeroKey::Shader(id) => {
+                if self.hero_key.as_ref() == Some(&wanted) && self.hero_bmp.is_some() {
+                    return;
+                }
+                let raw = crate::shaders_builtin::find_builtin_shader(id)
+                    .and_then(|s| {
+                        let full = crate::shaders_builtin::build_full_hlsl(s.hlsl);
+                        crate::shader::render_shader_frames_bgra(
+                            &full,
+                            SHADER_HERO_W,
+                            SHADER_HERO_H,
+                            1,
+                            crate::shader::ShaderParams::default(),
+                        )
+                    })
+                    .and_then(|mut fs| fs.pop())
+                    .unwrap_or_else(|| {
+                        render_ambient_bgra(snap.preset, SHADER_HERO_W, SHADER_HERO_H, 0.2)
+                    });
+                let small = downsample_bgra(&raw, SHADER_HERO_W, SHADER_HERO_H, BLUR_W, BLUR_H);
+                let blurred = box_blur_bgra(&small, BLUR_W, BLUR_H, 6);
+                let hero_bmp = Self::create_bgra_bitmap(&rt, &raw, SHADER_HERO_W, SHADER_HERO_H);
                 let blur_bmp = Self::create_bgra_bitmap(&rt, &blurred, BLUR_W, BLUR_H);
                 self.blur_brush = blur_bmp
                     .as_ref()
@@ -1459,6 +1502,22 @@ impl HubUi {
                 };
                 let name = match snap.mode {
                     Mode::Ambient => Cow::Borrowed(preset_name(snap.preset, s)),
+                    Mode::Shader => snap
+                        .shader_id
+                        .and_then(crate::shaders_builtin::find_builtin_shader)
+                        .map(|d| {
+                            Cow::Borrowed(if snap.lang == Lang::Vi {
+                                d.title_vi
+                            } else {
+                                d.title_en
+                            })
+                        })
+                        .or_else(|| {
+                            snap.current_path
+                                .and_then(|p| p.file_name())
+                                .map(|n| Cow::Owned(n.to_string_lossy().into_owned()))
+                        })
+                        .unwrap_or(Cow::Borrowed("Shader")),
                     Mode::Image | Mode::Video => snap
                         .current_path
                         .and_then(|p| p.file_name())
@@ -3857,6 +3916,8 @@ fn discover_source_label(source: DiscoverSource, s: &Strings) -> &'static str {
         DiscoverSource::Apod => s.gal_apod,
         DiscoverSource::Video => s.disc_video,
         DiscoverSource::Wiki => s.disc_wiki,
+        DiscoverSource::Shader => s.ws_tab_shaders,
+        DiscoverSource::Community => "Workshop",
     }
 }
 

@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "sample-neon-rain",
+      "title": "Sample Neon Rain (Replace URL)",
+      "author": "Community",
+      "kind": "video",
+      "category": "cyberpunk",
+      "tags": ["neon", "rain", "loop"],
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "size_bytes": 12582912,
+      "thumb_url": "https://raw.githubusercontent.com/ngusi3254-stack/litepaper-workshop/main/thumbs/sample-neon-rain.jpg",
+      "preview_strip_url": "https://raw.githubusercontent.com/ngusi3254-stack/litepaper-workshop/main/strips/sample-neon-rain.jpg",
+      "preview_frames": 6,
+      "download_url": "https://github.com/ngusi3254-stack/litepaper-workshop/releases/download/assets-v1/sample-neon-rain.mp4",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "featured": true
+    },
+    {
+      "id": "sample-aurora-hlsl",
+      "title": "Sample Custom Shader (Replace URL)",
+      "author": "Community",
+      "kind": "shader",
+      "category": "space",
+      "tags": ["shader", "hlsl", "aurora"],
+      "width": 3840,
+      "height": 2160,
+      "fps": 60,
+      "size_bytes": 4096,
+      "thumb_url": "https://raw.githubusercontent.com/ngusi3254-stack/litepaper-workshop/main/thumbs/sample-aurora-hlsl.jpg",
+      "download_url": "https://raw.githubusercontent.com/ngusi3254-stack/litepaper-workshop/main/shaders/sample-aurora-hlsl.hlsl",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "featured": true
+    }
+  ]
+}

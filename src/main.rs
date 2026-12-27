@@ -13,11 +13,14 @@ mod i18n;
 mod icon;
 mod json;
 mod media;
+mod shader;
+mod shaders_builtin;
 mod thumbs;
 mod video_sr;
+mod workshop;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -68,11 +71,14 @@ use config::{
 use desktop::{attach_behind_desktop_icons, target_monitor_rect_and_count};
 use detect::{is_occluded_by_foreground, is_on_battery, OcclusionHooks};
 use discover::{
-    DiscoverCmd, DiscoverError, DiscoverEvent, DiscoverItem, DiscoverSource, DiscoverWorker,
-    WallhavenCat, WallhavenSort,
+    builtin_shader_items, find_installed_path, DiscoverCmd, DiscoverError, DiscoverEvent,
+    DiscoverItem, DiscoverSource, DiscoverWorker, WallhavenCat, WallhavenSort,
 };
 use dnd::{collect_media_paths_from_hdrop, register_hub_drop_target, revoke_hub_drop_target};
-use gallery::{GalleryAction, GallerySnapshot, GalleryUi, GALLERY_LOGICAL_H, GALLERY_LOGICAL_W};
+use gallery::{
+    item_key, GalleryAction, GallerySnapshot, GalleryUi, MoreSubSource, WorkshopTab,
+    GALLERY_LOGICAL_H, GALLERY_LOGICAL_W,
+};
 use hub::{
     apply_dwm_chrome, AutoPauseReason, BannerError, HubAction, HubSnapshot, HubUi, ReelMode,
     HUB_LOGICAL_H, HUB_LOGICAL_W,
@@ -80,7 +86,9 @@ use hub::{
 use i18n::{strings, Lang};
 use icon::create_app_icon;
 use media::{trim_working_set, ComRuntime, Mode, Renderer};
+use shader::ShaderParams;
 use thumbs::ThumbWorker;
+use workshop::{load_favorites, save_favorites, WorkshopCategory};
 
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -89,7 +97,9 @@ const WM_DPICHANGED: u32 = 0x02E0;
 const TIMER_FRAME: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_OCCLUSION_DEBOUNCE: usize = 3;
+const TIMER_GALLERY_HOVER: usize = 4;
 const AMBIENT_FRAME_INTERVAL_MS: u32 = 130;
+const GALLERY_ANIM_INTERVAL_MS: u32 = 150;
 const STATUS_TIMER_INTERVAL_MS: u32 = 1000;
 const OCCLUSION_DEBOUNCE_MS: u32 = 150;
 const WM_TRAY: u32 = WM_APP + 1;
@@ -204,6 +214,13 @@ struct AppState {
     gallery_render_retry_done: bool,
     gallery_pending_release: bool,
     gallery_pending_resize: bool,
+    workshop_tab: WorkshopTab,
+    workshop_cat: WorkshopCategory,
+    more_sub: MoreSubSource,
+    favorites: HashSet<String>,
+    favorite_items_cache: HashMap<String, DiscoverItem>,
+    installed_keys: HashSet<String>,
+    gallery_anim_timer_on: bool,
     thumb_worker: Option<ThumbWorker>,
     discover_worker: Option<DiscoverWorker>,
     discover_gen: u64,
@@ -767,11 +784,24 @@ fn main() {
     renderer.set_muted(cfg.muted);
     renderer.set_volume(cfg.volume);
     renderer.set_speed(cfg.speed);
+    renderer.set_monitor_rect(monitor_rect);
+    renderer.set_shader_params(ShaderParams {
+        speed: cfg.shader_speed,
+        intensity: cfg.shader_intensity,
+        hue_deg: cfg.shader_hue,
+        mouse_reactive: cfg.shader_mouse,
+    });
 
     let library = Config::load_library(cfg.wallpaper_path.as_deref());
+    let favorites = load_favorites();
 
     let mut error_banner = None;
-    if let Some(path) = cfg.wallpaper_path.clone() {
+    if let Some(sh_id) = cfg.shader_id.clone() {
+        if renderer.load_builtin_shader(&sh_id).is_err() {
+            error_banner = Some(BannerError::OpenFailed);
+            renderer.set_ambient_preset(cfg.preset);
+        }
+    } else if let Some(path) = cfg.wallpaper_path.clone() {
         if path.exists() {
             if renderer.load_wallpaper(&path).is_err() {
                 error_banner = Some(BannerError::OpenFailed);
@@ -819,6 +849,13 @@ fn main() {
             gallery_render_retry_done: false,
             gallery_pending_release: false,
             gallery_pending_resize: false,
+            workshop_tab: WorkshopTab::Featured,
+            workshop_cat: WorkshopCategory::All,
+            more_sub: MoreSubSource::Wallhaven,
+            favorites,
+            favorite_items_cache: HashMap::new(),
+            installed_keys: HashSet::new(),
+            gallery_anim_timer_on: false,
             thumb_worker: None,
             discover_worker: None,
             discover_gen: 0,
@@ -1056,9 +1093,38 @@ fn start_discover_search(hwnd: HWND, reset_page: bool, append: bool) {
             app.discover_items.clear();
             app.gallery_status = None;
         }
-        // Short-circuit empty-key Video tab on UI thread so the MoeWalls/MotionBGs hub
-        // renders instantaneously instead of waiting behind any in-flight search.
-        if app.discover_source == DiscoverSource::Video && app.config.pixabay_key.is_empty() {
+        // Short-circuit offline tabs (Shaders / Favorites / empty-key Video) on UI thread.
+        if app.workshop_tab == WorkshopTab::Favorites {
+            let lang_vi = app.config.lang == Lang::Vi;
+            let q_lower = query.trim().to_lowercase();
+            let mut seen = HashSet::new();
+            let mut fav_items: Vec<DiscoverItem> =
+                builtin_shader_items(WorkshopCategory::All, &query, lang_vi)
+                    .into_iter()
+                    .filter(|it| app.favorites.contains(&item_key(it.source, &it.id)))
+                    .filter(|it| seen.insert(item_key(it.source, &it.id)))
+                    .collect();
+            for (k, item) in &app.favorite_items_cache {
+                if !app.favorites.contains(k) || !seen.insert(k.clone()) {
+                    continue;
+                }
+                if !q_lower.is_empty()
+                    && !item.title.to_lowercase().contains(&q_lower)
+                    && !item.meta.author.to_lowercase().contains(&q_lower)
+                    && !item.meta.category.as_str().contains(&q_lower)
+                {
+                    continue;
+                }
+                fav_items.push(item.clone());
+            }
+            app.discover_items = fav_items;
+            app.discover_loading = false;
+            app.discover_has_more = false;
+            return None;
+        }
+        if app.workshop_tab == WorkshopTab::Shaders && app.config.workshop_feed_url.is_empty() {
+            let lang_vi = app.config.lang == Lang::Vi;
+            app.discover_items = builtin_shader_items(app.workshop_cat, &query, lang_vi);
             app.discover_loading = false;
             app.discover_has_more = false;
             return None;
@@ -1069,6 +1135,12 @@ fn start_discover_search(hwnd: HWND, reset_page: bool, append: bool) {
         } else {
             24
         };
+        let cat_filter =
+            if app.workshop_tab == WorkshopTab::More && app.more_sub == MoreSubSource::Wallhaven {
+                WallhavenCat::All
+            } else {
+                app.gallery_cat
+            };
         Some(DiscoverCmd::Search {
             gen: app.discover_gen,
             source: app.discover_source,
@@ -1076,7 +1148,10 @@ fn start_discover_search(hwnd: HWND, reset_page: bool, append: bool) {
             page: app.discover_page,
             per_page,
             sort: app.gallery_sort,
-            cat: app.gallery_cat,
+            cat: cat_filter,
+            category: app.workshop_cat,
+            lang_vi: app.config.lang == Lang::Vi,
+            workshop_feed_url: app.config.workshop_feed_url.clone(),
             wallhaven_key: app.config.wallhaven_key.clone(),
             pixabay_key: app.config.pixabay_key.clone(),
         })
@@ -1092,6 +1167,21 @@ fn start_discover_search(hwnd: HWND, reset_page: bool, append: bool) {
                 worker.send(cmd);
             }
         });
+    } else {
+        // Keep worker's `latest_search_gen` in sync when a tab short-circuits on the UI thread,
+        // otherwise `FetchThumb` requests for the new generation get dropped as stale.
+        let new_gen = APP.with(|cell| cell.borrow().as_ref().map(|a| a.discover_gen));
+        if let Some(gen) = new_gen {
+            APP.with(|cell| {
+                if let Some(worker) = cell
+                    .borrow()
+                    .as_ref()
+                    .and_then(|app| app.discover_worker.as_ref())
+                {
+                    worker.set_search_gen(gen);
+                }
+            });
+        }
     }
     invalidate_gallery();
     invalidate_hub(hwnd);
@@ -1224,12 +1314,14 @@ fn hide_gallery(ghwnd: HWND) {
     if !ghwnd.0.is_null() {
         // SAFETY: `ghwnd` is the live Gallery window.
         unsafe {
+            let _ = KillTimer(ghwnd, TIMER_GALLERY_HOVER);
             let _ = ShowWindow(ghwnd, SW_HIDE);
         }
     }
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             app.gallery_tracking_mouse = false;
+            app.gallery_anim_timer_on = false;
         }
     });
     release_gallery_or_queue();
@@ -1237,7 +1329,114 @@ fn hide_gallery(ghwnd: HWND) {
     trim_working_set();
 }
 
+fn sync_gallery_anim_timer(ghwnd: HWND) {
+    if ghwnd.0.is_null() {
+        return;
+    }
+    let want = with_gallery(|g| g.needs_anim_timer()).unwrap_or(false);
+    let action = APP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let app = guard.as_mut()?;
+        if want && !app.gallery_anim_timer_on {
+            app.gallery_anim_timer_on = true;
+            Some(true)
+        } else if !want && app.gallery_anim_timer_on {
+            app.gallery_anim_timer_on = false;
+            Some(false)
+        } else {
+            None
+        }
+    });
+    match action {
+        Some(true) => unsafe {
+            SetTimer(ghwnd, TIMER_GALLERY_HOVER, GALLERY_ANIM_INTERVAL_MS, None);
+        },
+        Some(false) => unsafe {
+            let _ = KillTimer(ghwnd, TIMER_GALLERY_HOVER);
+        },
+        None => {}
+    }
+}
+
+fn refresh_installed_keys() {
+    APP.with(|cell| {
+        if let Some(app) = cell.borrow_mut().as_mut() {
+            app.installed_keys.clear();
+            for item in &app.discover_items {
+                if find_installed_path(item).is_some() {
+                    app.installed_keys.insert(item_key(item.source, &item.id));
+                }
+            }
+        }
+    });
+}
+
+fn apply_builtin_shader(control_hwnd: HWND, id: &str) -> bool {
+    let was_dxgi =
+        with_renderer(|r| matches!(r.mode(), Mode::Video | Mode::Shader)).unwrap_or(false);
+    let ok = matches!(with_renderer(|r| r.load_builtin_shader(id)), Some(Ok(())));
+    if ok {
+        recreate_wallpaper_surface_if_needed(was_dxgi);
+    }
+    APP.with(|cell| {
+        if let Some(app) = cell.borrow_mut().as_mut() {
+            if ok {
+                app.config.shader_id = Some(id.to_string());
+                app.config.wallpaper_path = None;
+                app.config.save();
+                app.auto_paused = false;
+                app.auto_pause_reason = AutoPauseReason::None;
+                app.error_banner = None;
+                let s = strings(app.config.lang);
+                app.gallery_status = Some(s.gal_applied_ok.to_string());
+            } else {
+                app.error_banner = Some(BannerError::OpenFailed);
+            }
+        }
+    });
+    apply_pause_state(control_hwnd);
+    evaluate_auto_pause(control_hwnd);
+    invalidate_gallery();
+    ok
+}
+
 fn start_single_discover_download(control_hwnd: HWND, idx: usize, apply: bool) {
+    let shader_id = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|a| a.discover_items.get(idx))
+            .and_then(|it| it.meta.shader_id.clone())
+    });
+    if let Some(id) = shader_id {
+        apply_builtin_shader(control_hwnd, &id);
+        return;
+    }
+    if apply {
+        let existing = APP.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|a| a.discover_items.get(idx))
+                .and_then(find_installed_path)
+        });
+        if let Some(path) = existing {
+            let ok = apply_wallpaper_path(control_hwnd, path, true);
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    let s = strings(app.config.lang);
+                    app.gallery_status = Some(
+                        if ok {
+                            s.gal_applied_ok
+                        } else {
+                            s.gal_err_decode
+                        }
+                        .to_string(),
+                    );
+                }
+            });
+            invalidate_gallery();
+            return;
+        }
+    }
     let req = APP.with(|cell| {
         let mut guard = cell.borrow_mut();
         let app = guard.as_mut()?;
@@ -1376,7 +1575,7 @@ fn update_timers(control_hwnd: HWND) {
     }
 
     let need_status = use_occlusion_polling
-        && matches!(mode, Mode::Video | Mode::Ambient)
+        && matches!(mode, Mode::Video | Mode::Ambient | Mode::Shader)
         && (auto_pause || pause_on_battery);
     if need_status {
         // SAFETY: Valid timer ID and interval on the live Hub window.
@@ -1390,6 +1589,7 @@ fn update_timers(control_hwnd: HWND) {
             Mode::Video => {
                 video_interval_ms.unwrap_or_else(|| (1000 / fps_cap.clamp(10, 120)).max(8))
             }
+            Mode::Shader => (1000 / fps_cap.clamp(10, 120)).max(8),
             Mode::Ambient => AMBIENT_FRAME_INTERVAL_MS,
             Mode::Image => return,
         };
@@ -1452,6 +1652,7 @@ fn reattach_and_resize() {
         }
     });
     with_renderer(|r| {
+        r.set_monitor_rect(rect);
         let _ = r.resize(w, h);
     });
 }
@@ -1471,12 +1672,12 @@ fn maybe_request_transcode(hwnd: HWND) {
 /// Replaces the wallpaper surface HWND when leaving `Mode::Video`, because Windows DWM
 /// retains a dropped DXGI flip-model swap-chain surface over subsequent GDI/D2D paints
 /// on the same HWND.
-fn recreate_wallpaper_surface_if_needed(was_video: bool) {
-    if !was_video {
+fn recreate_wallpaper_surface_if_needed(was_dxgi: bool) {
+    if !was_dxgi {
         return;
     }
     let cur_mode = with_renderer(|r| r.mode());
-    if cur_mode == Some(Mode::Video) || cur_mode.is_none() {
+    if matches!(cur_mode, Some(Mode::Video | Mode::Shader)) || cur_mode.is_none() {
         return;
     }
     let info = APP.with(|cell| {
@@ -1532,11 +1733,12 @@ fn recreate_wallpaper_surface_if_needed(was_video: bool) {
 }
 
 fn apply_wallpaper_path(control_hwnd: HWND, path: PathBuf, push_front: bool) -> bool {
-    let was_video = with_renderer(|r| r.mode() == Mode::Video).unwrap_or(false);
+    let was_dxgi =
+        with_renderer(|r| matches!(r.mode(), Mode::Video | Mode::Shader)).unwrap_or(false);
     let load_res = with_renderer(|r| r.load_wallpaper(&path));
     let succeeded = matches!(load_res, Some(Ok(())));
     if succeeded {
-        recreate_wallpaper_surface_if_needed(was_video);
+        recreate_wallpaper_surface_if_needed(was_dxgi);
     }
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
@@ -1547,6 +1749,7 @@ fn apply_wallpaper_path(control_hwnd: HWND, path: PathBuf, push_front: bool) -> 
                     Config::ensure_library_item(&mut app.library, &path);
                 }
                 app.config.wallpaper_path = Some(path.clone());
+                app.config.shader_id = None;
                 app.config.save();
                 app.auto_paused = false;
                 app.auto_pause_reason = AutoPauseReason::None;
@@ -1571,17 +1774,19 @@ fn apply_dropped_media(hwnd: HWND, paths: Vec<PathBuf>) {
     let Some(first) = paths.first().cloned() else {
         return;
     };
-    let was_video = with_renderer(|r| r.mode() == Mode::Video).unwrap_or(false);
+    let was_dxgi =
+        with_renderer(|r| matches!(r.mode(), Mode::Video | Mode::Shader)).unwrap_or(false);
     let load_res = with_renderer(|r| r.load_wallpaper(&first));
     let succeeded = matches!(load_res, Some(Ok(())));
     if succeeded {
-        recreate_wallpaper_surface_if_needed(was_video);
+        recreate_wallpaper_surface_if_needed(was_dxgi);
     }
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             Config::push_library_items(&mut app.library, &paths);
             if succeeded {
                 app.config.wallpaper_path = Some(first);
+                app.config.shader_id = None;
                 app.config.save();
                 app.auto_paused = false;
                 app.auto_pause_reason = AutoPauseReason::None;
@@ -1789,13 +1994,15 @@ fn dispatch_action(hwnd: HWND, action: HubAction) {
             }
         }
         HubAction::SelectPreset(preset) => {
-            let was_video = with_renderer(|r| r.mode() == Mode::Video).unwrap_or(false);
+            let was_dxgi =
+                with_renderer(|r| matches!(r.mode(), Mode::Video | Mode::Shader)).unwrap_or(false);
             with_renderer(|r| r.set_ambient_preset(preset));
-            recreate_wallpaper_surface_if_needed(was_video);
+            recreate_wallpaper_surface_if_needed(was_dxgi);
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.config.preset = preset;
                     app.config.wallpaper_path = None;
+                    app.config.shader_id = None;
                     app.config.save();
                     app.auto_paused = false;
                     app.auto_pause_reason = AutoPauseReason::None;
@@ -2054,6 +2261,7 @@ fn handle_hub_paint(hwnd: HWND) {
             app.discover_error,
             app.discover_items.clone(),
             app.discover_downloading_id.clone(),
+            renderer.shader_id().map(str::to_string),
         ))
     });
 
@@ -2090,6 +2298,7 @@ fn handle_hub_paint(hwnd: HWND) {
         discover_error,
         discover_items,
         discover_downloading_id,
+        shader_id,
     )) = taken
     {
         let snap = HubSnapshot {
@@ -2123,6 +2332,7 @@ fn handle_hub_paint(hwnd: HWND) {
             discover_error,
             discover_items: &discover_items,
             discover_downloading_id: discover_downloading_id.as_deref(),
+            shader_id: shader_id.as_deref(),
         };
         let end_draw_failed = hub.render(&snap);
         let thumb_reqs = hub.drain_thumb_requests();
@@ -2153,6 +2363,10 @@ fn handle_hub_paint(hwnd: HWND) {
                             url,
                             w,
                             h,
+                            shader_id: None,
+                            preview_strip_url: None,
+                            preview_frames: 1,
+                            custom_feed: false,
                         });
                     }
                 }
@@ -2392,9 +2606,10 @@ fn handle_discover_ready(hwnd: HWND) {
                     w,
                     h,
                     pixels,
+                    frames,
                 } => {
                     if gen == app.discover_gen {
-                        thumbs.push((item_id, source, w, h, pixels));
+                        thumbs.push((item_id, source, w, h, pixels, frames));
                     }
                 }
                 DiscoverEvent::DownloadDone {
@@ -2437,6 +2652,7 @@ fn handle_discover_ready(hwnd: HWND) {
     });
 
     if need_reset_gallery {
+        refresh_installed_keys();
         let _ = with_gallery(|g| g.reset_for_new_results());
     }
 
@@ -2451,7 +2667,7 @@ fn handle_discover_ready(hwnd: HWND) {
             let hub_thumbs = thumbs.clone();
             let hub_dirty = with_hub(|h| {
                 let mut any = false;
-                for (item_id, source, w, h_px, pixels) in hub_thumbs {
+                for (item_id, source, w, h_px, pixels, _) in hub_thumbs {
                     any |= h.apply_discover_thumb(item_id, source, w, h_px, pixels);
                 }
                 any
@@ -2459,8 +2675,8 @@ fn handle_discover_ready(hwnd: HWND) {
             .unwrap_or(false);
             let gal_dirty = with_gallery(|g| {
                 let mut any = false;
-                for (item_id, source, w, h_px, pixels) in thumbs {
-                    any |= g.apply_thumb(item_id, source, w, h_px, pixels);
+                for (item_id, source, w, h_px, pixels, frames) in thumbs {
+                    any |= g.apply_thumb(item_id, source, w, h_px, pixels, frames);
                 }
                 any
             })
@@ -2469,7 +2685,7 @@ fn handle_discover_ready(hwnd: HWND) {
         } else if has_hub {
             let hub_dirty = with_hub(|h| {
                 let mut any = false;
-                for (item_id, source, w, h_px, pixels) in thumbs {
+                for (item_id, source, w, h_px, pixels, _) in thumbs {
                     any |= h.apply_discover_thumb(item_id, source, w, h_px, pixels);
                 }
                 any
@@ -2479,14 +2695,21 @@ fn handle_discover_ready(hwnd: HWND) {
         } else if has_gallery {
             let gal_dirty = with_gallery(|g| {
                 let mut any = false;
-                for (item_id, source, w, h_px, pixels) in thumbs {
-                    any |= g.apply_thumb(item_id, source, w, h_px, pixels);
+                for (item_id, source, w, h_px, pixels, frames) in thumbs {
+                    any |= g.apply_thumb(item_id, source, w, h_px, pixels, frames);
                 }
                 any
             })
             .unwrap_or(false);
             dirty |= gal_dirty;
         }
+        let ghwnd_anim = APP.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|a| a.gallery_hwnd)
+                .unwrap_or_default()
+        });
+        sync_gallery_anim_timer(ghwnd_anim);
     }
 
     for (path, apply) in downloads {
@@ -2515,6 +2738,7 @@ fn handle_discover_ready(hwnd: HWND) {
             });
             invalidate_thumb_or_queue(&path);
         }
+        refresh_installed_keys();
         should_pump_batch = true;
         dirty = true;
     }
@@ -2577,6 +2801,17 @@ fn handle_gallery_paint(ghwnd: HWND) {
             app.discover_downloading_id.clone(),
             app.gallery_batch_done,
             app.gallery_batch_total,
+            app.workshop_tab,
+            app.workshop_cat,
+            app.more_sub,
+            app.favorites.clone(),
+            app.installed_keys.clone(),
+            ShaderParams {
+                speed: app.config.shader_speed,
+                intensity: app.config.shader_intensity,
+                hue_deg: app.config.shader_hue,
+                mouse_reactive: app.config.shader_mouse,
+            },
         ))
     });
 
@@ -2597,11 +2832,20 @@ fn handle_gallery_paint(ghwnd: HWND) {
         downloading_id,
         batch_done,
         batch_total,
+        tab,
+        category,
+        more_sub,
+        favorites,
+        installed,
+        shader_params,
     )) = taken
     {
         let snap = GallerySnapshot {
             lang,
             is_dark,
+            tab,
+            category,
+            more_sub,
             source,
             sort,
             cat,
@@ -2614,6 +2858,9 @@ fn handle_gallery_paint(ghwnd: HWND) {
             downloading_id: downloading_id.as_deref(),
             batch_done,
             batch_total,
+            favorites: &favorites,
+            installed: &installed,
+            shader_params,
         };
         let end_draw_failed = gallery.render(&snap);
         let thumb_reqs = gallery.drain_thumb_requests();
@@ -2626,14 +2873,18 @@ fn handle_gallery_paint(ghwnd: HWND) {
                     .as_ref()
                     .and_then(|a| a.discover_worker.as_ref())
                 {
-                    for (src, item_id, url, w, h) in thumb_reqs {
+                    for req in thumb_reqs {
                         worker.send(DiscoverCmd::FetchThumb {
                             gen: discover_gen,
-                            item_id,
-                            source: src,
-                            url,
-                            w,
-                            h,
+                            item_id: req.item_id,
+                            source: req.source,
+                            url: req.url,
+                            w: req.w,
+                            h: req.h,
+                            shader_id: req.shader_id,
+                            preview_strip_url: req.preview_strip_url,
+                            preview_frames: req.preview_frames,
+                            custom_feed: req.custom_feed,
                         });
                     }
                 }
@@ -2702,6 +2953,154 @@ fn dispatch_gallery_action(control_hwnd: HWND, ghwnd: HWND, action: GalleryActio
             if let Some(lang) = next {
                 update_lang(control_hwnd, lang);
             }
+        }
+        GalleryAction::SetTab(tab) => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    let prev = app.workshop_tab;
+                    app.workshop_tab = tab;
+                    app.discover_source = match tab {
+                        WorkshopTab::Featured => {
+                            if matches!(prev, WorkshopTab::Anime | WorkshopTab::Photos) {
+                                app.workshop_cat = WorkshopCategory::All;
+                            }
+                            DiscoverSource::All
+                        }
+                        WorkshopTab::Video => {
+                            if matches!(prev, WorkshopTab::Anime | WorkshopTab::Photos) {
+                                app.workshop_cat = WorkshopCategory::All;
+                            }
+                            DiscoverSource::Video
+                        }
+                        WorkshopTab::Shaders => {
+                            if matches!(prev, WorkshopTab::Anime | WorkshopTab::Photos) {
+                                app.workshop_cat = WorkshopCategory::All;
+                            }
+                            DiscoverSource::Shader
+                        }
+                        WorkshopTab::Anime => {
+                            app.workshop_cat = WorkshopCategory::Anime;
+                            DiscoverSource::Video
+                        }
+                        WorkshopTab::Photos => {
+                            app.workshop_cat = WorkshopCategory::Cyberpunk;
+                            DiscoverSource::Video
+                        }
+                        WorkshopTab::Favorites => DiscoverSource::Shader,
+                        WorkshopTab::More => app.more_sub.as_source(),
+                    };
+                    app.discover_items.clear();
+                }
+            });
+            start_discover_search(control_hwnd, true, false);
+            sync_gallery_anim_timer(ghwnd);
+        }
+        GalleryAction::SetCategory(cat) => {
+            let changed = APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if app.workshop_cat != cat {
+                        app.workshop_cat = cat;
+                        return true;
+                    }
+                }
+                false
+            });
+            if changed {
+                start_discover_search(control_hwnd, true, false);
+            }
+        }
+        GalleryAction::SetMoreSub(sub) => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.more_sub = sub;
+                    app.discover_source = sub.as_source();
+                    app.discover_items.clear();
+                }
+            });
+            start_discover_search(control_hwnd, true, false);
+        }
+        GalleryAction::ToggleFavorite(idx) => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if let Some(item) = app.discover_items.get(idx) {
+                        let k = item_key(item.source, &item.id);
+                        if app.favorites.remove(&k) {
+                            app.favorite_items_cache.remove(&k);
+                        } else {
+                            app.favorites.insert(k.clone());
+                            app.favorite_items_cache.insert(k, item.clone());
+                        }
+                        save_favorites(&app.favorites);
+                    }
+                }
+            });
+            if APP.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .is_some_and(|a| a.workshop_tab == WorkshopTab::Favorites)
+            }) {
+                start_discover_search(control_hwnd, true, false);
+            } else {
+                invalidate_gallery();
+            }
+        }
+        GalleryAction::UninstallSelected => {
+            let idx = with_gallery(|g| g.selected_idx()).flatten();
+            if let Some(i) = idx {
+                let removed = APP.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let app = guard.as_mut()?;
+                    let item = app.discover_items.get(i)?.clone();
+                    let path = find_installed_path(&item)?;
+                    std::fs::remove_file(&path).ok()?;
+                    app.installed_keys.remove(&item_key(item.source, &item.id));
+                    app.library.retain(|p| !config::eq_path(p, &path));
+                    Config::save_library(&app.library);
+                    let s = strings(app.config.lang);
+                    app.gallery_status = Some(s.ws_uninstalled_ok.to_string());
+                    Some(())
+                });
+                if removed.is_some() {
+                    invalidate_gallery();
+                    invalidate_hub(control_hwnd);
+                }
+            }
+        }
+        GalleryAction::ImportLocalFile => {
+            if let Some(path) = pick_media_file(ghwnd) {
+                let ok = apply_wallpaper_path(control_hwnd, path, true);
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        let s = strings(app.config.lang);
+                        app.gallery_status = Some(
+                            if ok {
+                                s.ws_imported_ok
+                            } else {
+                                s.gal_err_decode
+                            }
+                            .to_string(),
+                        );
+                    }
+                });
+                invalidate_gallery();
+                invalidate_hub(control_hwnd);
+            }
+        }
+        GalleryAction::SetShaderParams { params, commit } => {
+            let p = params.clamped();
+            with_renderer(|r| r.set_shader_params(p));
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.config.shader_speed = p.speed;
+                    app.config.shader_intensity = p.intensity;
+                    app.config.shader_hue = p.hue_deg;
+                    app.config.shader_mouse = p.mouse_reactive;
+                    if commit {
+                        app.config.save();
+                    }
+                }
+            });
+            invalidate_gallery();
         }
         GalleryAction::SetSource(src) => {
             let should_search = APP.with(|cell| {
@@ -2924,6 +3323,7 @@ fn dispatch_gallery_action(control_hwnd: HWND, ghwnd: HWND, action: GalleryActio
         }
         GalleryAction::SelectItem(_) | GalleryAction::ToggleCheckItem(_) => {
             invalidate_gallery();
+            sync_gallery_anim_timer(ghwnd);
         }
         GalleryAction::ApplyItemNow(idx) => {
             start_single_discover_download(control_hwnd, idx, true);
@@ -2970,11 +3370,33 @@ unsafe extern "system" fn gallery_wnd_proc(
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let (action, dirty) = with_gallery(|g| g.on_mouse_down(x, y, ctrl))
                 .unwrap_or((GalleryAction::None, false));
+            if matches!(action, GalleryAction::SetShaderParams { .. }) {
+                let _ = SetCapture(hwnd);
+            }
             if dirty {
                 invalidate_gallery();
             }
             if action != GalleryAction::None {
                 dispatch_gallery_action(control_hwnd, hwnd, action);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(action) = with_gallery(|g| g.on_mouse_up(x, y)).flatten() {
+                let _ = ReleaseCapture();
+                dispatch_gallery_action(control_hwnd, hwnd, action);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_GALLERY_HOVER {
+                if with_gallery(|g| g.advance_anim()).unwrap_or(false) {
+                    invalidate_gallery();
+                } else {
+                    sync_gallery_anim_timer(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -3009,8 +3431,13 @@ unsafe extern "system" fn gallery_wnd_proc(
                 // SAFETY: `tme` is initialized with the correct struct size and live `hwnd`.
                 let _ = TrackMouseEvent(&mut tme);
             }
-            if with_gallery(|g| g.on_mouse_move(x, y)).unwrap_or(false) {
+            let (move_action, dirty) =
+                with_gallery(|g| g.on_mouse_move(x, y)).unwrap_or((None, false));
+            if let Some(act) = move_action {
+                dispatch_gallery_action(control_hwnd, hwnd, act);
+            } else if dirty {
                 invalidate_gallery();
+                sync_gallery_anim_timer(hwnd);
             }
             LRESULT(0)
         }
@@ -3023,6 +3450,7 @@ unsafe extern "system" fn gallery_wnd_proc(
             if with_gallery(|g| g.on_mouse_leave()).unwrap_or(false) {
                 invalidate_gallery();
             }
+            sync_gallery_anim_timer(hwnd);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -3612,7 +4040,7 @@ fn show_tray_menu(hwnd: HWND) {
 
 fn pick_media_file(hwnd: HWND) -> Option<PathBuf> {
     let filter: Vec<u16> =
-        "Media Files\0*.mp4;*.mkv;*.mov;*.wmv;*.avi;*.webm;*.m4v;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0Video Files\0*.mp4;*.mkv;*.mov;*.wmv;*.avi;*.webm;*.m4v\0Image Files\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0All Files\0*.*\0\0"
+        "Media & Shaders\0*.mp4;*.mkv;*.mov;*.wmv;*.avi;*.webm;*.m4v;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff;*.hlsl\0HLSL Shaders\0*.hlsl\0Video Files\0*.mp4;*.mkv;*.mov;*.wmv;*.avi;*.webm;*.m4v\0Image Files\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff\0All Files\0*.*\0\0"
             .encode_utf16()
             .collect();
 
